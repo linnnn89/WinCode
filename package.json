@@ -23,7 +23,7 @@
     "test:repomix-real": "tsx scripts/verify-repomix-real.ts",
     "test:mixed-load": "tsx scripts/verify-mixed-load.ts",
     "test:error-contracts": "tsx scripts/verify-error-contracts.ts",
-    "test:owner-death": "node scripts/verify-owner-death.ts",
+    "test:owner-death": "node scripts/verify-owner-death.mjs",
     "test:roslyn-host": "node scripts/verify-roslyn-host.mjs",
     "test:tavern-context": "tsx scripts/verify-tavern-context.ts",
     "test:e2e": "tsx scripts/test-mcp-client.ts",

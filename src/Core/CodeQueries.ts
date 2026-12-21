@@ -56,6 +56,23 @@ export interface CodeSymbol {
   column?: number;
 }
 
+/** 引用类别来自单跳语法上下文；无法判定的成员引用保持 reference，不代表运行时分发。 */
+export type ReferenceKind = 'call' | 'construct' | 'inherit' | 'attribute' | 'type-use' | 'reference';
+
+/** Roslyn 快照中的外层调用者摘要；referenceCount 仅统计本次实际返回的引用。 */
+export interface SymbolCaller {
+  id: number;
+  name: string;
+  kind: string;
+  file: string;
+  line: number;
+  column?: number;
+  signature?: string;
+  containerName?: string;
+  referenceCount: number;
+  isTest: boolean;
+}
+
 export interface SymbolReference {
   symbolName: string;
   file: string;
@@ -66,6 +83,10 @@ export interface SymbolReference {
   start?: number;
   length?: number;
   project?: string;
+  /** 仅 includeCallers 的 Roslyn 引用返回。 */
+  referenceKind?: ReferenceKind;
+  /** 对应 callers[].id；无法归属到外层成员时缺省。 */
+  callerId?: number;
 }
 
 export interface FindSymbolsResult {
@@ -95,6 +116,8 @@ export interface FindReferencesResult {
   symbolName: string;
   totalReferences: number;
   references: SymbolReference[];
+  /** 仅 includeCallers 的 Roslyn 引用返回；与 references[].callerId 对应。 */
+  callers?: SymbolCaller[];
   source: CodeSource;
   analysisCompleteness: 'semantic' | 'degraded' | 'incomplete';
   limitations: string[];
@@ -137,7 +160,9 @@ export interface CodeSymbolQuery {
 
 export interface CodeReferenceQuery extends CodeSymbolQuery {
   findReferences(symbolName: string, relativePath?: string, operation?: OperationContext): Promise<SymbolReference[]>;
-  findReferencesDetailed?(symbolName: string, relativePath?: string, operation?: OperationContext, location?: SymbolLocation, limit?: number, requireDeclaration?: boolean): Promise<FindReferencesResult>;
+  findReferencesDetailed?(symbolName: string, relativePath?: string, operation?: OperationContext, location?: SymbolLocation, limit?: number, requireDeclaration?: boolean, includeCallers?: boolean): Promise<FindReferencesResult>;
+  /** Optional capability: impact analysis requests caller attribution without changing providers that lack it. */
+  findImpactReferencesDetailed?(symbolName: string, relativePath?: string, operation?: OperationContext, location?: SymbolLocation, limit?: number, requireDeclaration?: boolean): Promise<FindReferencesResult>;
 }
 
 export interface ContextCodeQuery extends CodeSymbolQuery {

@@ -35,6 +35,13 @@ export function referenceResponse(result: FindReferencesResult, maxOutputChars =
     trim('references', result.references.length, count => {
       data.references = result.references.slice(0, count);
       data.returnedReferences = count;
+      if (result.callers) {
+        // Keep caller identities consistent with returned references after output trimming.
+        const counts = new Map<number, number>();
+        for (const reference of data.references) if (reference.callerId !== undefined) counts.set(reference.callerId, (counts.get(reference.callerId) ?? 0) + 1);
+        data.callers = result.callers.filter(caller => counts.has(caller.id))
+          .map(caller => ({ ...caller, referenceCount: counts.get(caller.id)! }));
+      }
     });
     const candidates = result.candidates ?? [];
     trim('candidates', candidates.length, count => {

@@ -2,13 +2,16 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { WINCODE_VERSION, type RoslynConfig, type WinCodeConfig } from '../Core/Config.js';
 import { CodeQueryError, computeTypeMatchStats, type CodeSymbol, type ContextCodeQuery, type CodeReferenceQuery,
-  type FindReferencesResult, type FindSymbolsResult, type SemanticContext, type SymbolLocation, type SymbolReference } from '../Core/CodeQueries.js';
+  type FindReferencesResult, type FindSymbolsResult, type ReferenceKind, type SemanticContext, type SymbolCaller,
+  type SymbolLocation, type SymbolReference } from '../Core/CodeQueries.js';
 import type { AdapterHealth, AdapterLastError } from '../Core/AdapterStatus.js';
 import { checkOperation, type OperationContext } from '../Core/OperationContext.js';
 import { GatewayRestartRequiredError, Mutex, ResourceManager, TimeoutError } from '../Core/ResourceManager.js';
 import { RoslynHostClient, type HostReply } from './RoslynHostClient.js';
 
 const kinds = new Set(['class', 'interface', 'method', 'function', 'property', 'enum', 'struct', 'type']);
+const referenceKinds = new Set<ReferenceKind>(['call', 'construct', 'inherit', 'attribute', 'type-use', 'reference']);
+const callerKinds = new Set(['method', 'property', 'event', 'field', 'constructor', 'class', 'struct', 'interface', 'enum', 'type']);
 
 /**
  * 显式启用的直接 C# 语义适配器；只保留一个当前根/配置的 Host，不缓存语义结果或自动回退上游。
@@ -287,7 +290,7 @@ export class RoslynAdapter implements CodeReferenceQuery, ContextCodeQuery {
   findSymbolsInContent(content: string, file: string): CodeSymbol[] { return this.textDeclarations(content, file); }
 
   /** 精确引用只能使用本次搜索得到的定位；简单名结果保留候选，绝不选择第一个重载。 */
-  async findReferencesDetailed(symbolName: string, relativePath?: string, operation?: OperationContext, location?: SymbolLocation, limit?: number, requireDeclaration = false): Promise<FindReferencesResult> {
+  async findReferencesDetailed(symbolName: string, relativePath?: string, operation?: OperationContext, location?: SymbolLocation, limit?: number, requireDeclaration = false, includeCallers = false): Promise<FindReferencesResult> {
     if (limit !== undefined && (!location || !Number.isSafeInteger(limit) || limit < 1 || limit > 1000))
       throw new CodeQueryError('INVALID_ARGUMENT', 'limit must be an integer from 1 to 1000 and requires a Roslyn symbolLocation.');
     if (relativePath) this.localPath(relativePath);
@@ -307,6 +310,7 @@ export class RoslynAdapter implements CodeReferenceQuery, ContextCodeQuery {
       const includeDeclaration = requireDeclaration && this.referenceDeclaration;
       const reply = this.accept(await this.client!.request({ operation: 'references', snapshot: location.snapshotId, project: location.project,
         file: location.file, position: location.position, symbolName, ...(includeDeclaration ? { requireDeclaration: true } : {}),
+        ...(includeCallers ? { includeCallers: true } : {}),
         ...(limit === undefined ? {} : { limit }) }, this.options.queryTimeoutMs ?? 30000, operation));
       const declaration = includeDeclaration ? this.symbol(reply.declaration as CodeSymbol) : undefined;
       if (declaration && (declaration.name !== symbolName || declaration.location!.position !== location.position ||
@@ -315,16 +319,53 @@ export class RoslynAdapter implements CodeReferenceQuery, ContextCodeQuery {
         throw new CodeQueryError('HOST_PROTOCOL_ERROR', 'Resolved declaration does not match the requested location.');
       if (!Array.isArray(reply.references) || reply.references.length > (limit ?? 100) || typeof reply.truncated !== 'boolean' || !Number.isSafeInteger(reply.totalReferences))
         throw new CodeQueryError('HOST_PROTOCOL_ERROR', 'Invalid reference result.');
+      let callers: SymbolCaller[] | undefined;
+      if (includeCallers) {
+        if (!Array.isArray(reply.callers) || reply.callers.length > 1000) throw new CodeQueryError('HOST_PROTOCOL_ERROR', 'Invalid caller list.');
+        const seenCallers = new Set<number>();
+        callers = reply.callers.map((value: Record<string, unknown>) => {
+          if (!value || typeof value !== 'object' || !Number.isSafeInteger(value.id) || (value.id as number) < 0 || seenCallers.has(value.id as number) ||
+              typeof value.name !== 'string' || !value.name || value.name.length > 256 || typeof value.kind !== 'string' || !callerKinds.has(value.kind) ||
+              typeof value.file !== 'string' || typeof value.isTest !== 'boolean' || !Number.isSafeInteger(value.line) || (value.line as number) < 1 ||
+              !Number.isSafeInteger(value.column) || (value.column as number) < 1 || !Number.isSafeInteger(value.referenceCount) || (value.referenceCount as number) < 1 ||
+              (value.signature !== undefined && value.signature !== null && (typeof value.signature !== 'string' || value.signature.length > 300)) ||
+              (value.containerName !== undefined && value.containerName !== null && (typeof value.containerName !== 'string' || value.containerName.length > 256)))
+            throw new CodeQueryError('HOST_PROTOCOL_ERROR', 'Invalid caller descriptor.');
+          this.localPath(value.file);
+          seenCallers.add(value.id as number);
+          return { id: value.id as number, name: value.name, kind: value.kind, file: (value.file as string).replace(/\\/g, '/'), line: value.line as number, column: value.column as number,
+            ...(typeof value.signature === 'string' ? { signature: value.signature } : {}), ...(typeof value.containerName === 'string' ? { containerName: value.containerName } : {}),
+            referenceCount: value.referenceCount as number, isTest: value.isTest };
+        });
+      }
       const references: SymbolReference[] = reply.references.map((item: Record<string, unknown>) => {
         this.localPath(item.file as string); this.localPath(item.project as string);
         if (![item.line, item.column, item.length].every(value => Number.isSafeInteger(value) && (value as number) > 0) ||
             !Number.isSafeInteger(item.start) || (item.start as number) < 0 || typeof item.preview !== 'string') throw new CodeQueryError('HOST_PROTOCOL_ERROR', 'Invalid reference span.');
+        if (includeCallers) {
+          if (typeof item.referenceKind !== 'string' || !referenceKinds.has(item.referenceKind as ReferenceKind))
+            throw new CodeQueryError('HOST_PROTOCOL_ERROR', 'Invalid reference kind.');
+          if (item.callerId !== null && item.callerId !== undefined &&
+              (!Number.isSafeInteger(item.callerId) || !callers!.some(caller => caller.id === item.callerId)))
+            throw new CodeQueryError('HOST_PROTOCOL_ERROR', 'Reference caller does not match the caller list.');
+        }
         return { ...item, symbolName, lineKind: 'reference' } as unknown as SymbolReference;
       });
+      if (callers) {
+        const counts = new Map<number, number>();
+        for (const reference of references) if (reference.callerId !== undefined) counts.set(reference.callerId, (counts.get(reference.callerId) ?? 0) + 1);
+        if (callers.some(caller => (counts.get(caller.id) ?? 0) !== caller.referenceCount))
+          throw new CodeQueryError('HOST_PROTOCOL_ERROR', 'Caller reference counts disagree with returned references.');
+      }
       if ((reply.totalReferences as number) < references.length || reply.snapshot !== location.snapshotId) throw new CodeQueryError('HOST_PROTOCOL_ERROR', 'Reference snapshot/coverage mismatch.');
-      return { symbolName, symbolLocation: location, ...(declaration ? { declaration } : {}), references, totalReferences: reply.totalReferences as number, source: 'roslyn', analysisCompleteness: 'incomplete',
+      return { symbolName, symbolLocation: location, ...(declaration ? { declaration } : {}), references, ...(callers ? { callers } : {}), totalReferences: reply.totalReferences as number, source: 'roslyn', analysisCompleteness: 'incomplete',
         queryComplete: false, truncated: reply.truncated, resolution: 'resolved', limitations: this.limitations(reply), semanticContext: this.evidence(reply) };
     });
+  }
+
+  /** Impact analysis shares the same snapshot query and opts into caller attribution. */
+  async findImpactReferencesDetailed(symbolName: string, relativePath?: string, operation?: OperationContext, location?: SymbolLocation, limit?: number, requireDeclaration = false): Promise<FindReferencesResult> {
+    return this.findReferencesDetailed(symbolName, relativePath, operation, location, limit, requireDeclaration, true);
   }
 
   /** 兼容已有内部数组接口；无定位时只返回已实际查询的引用，候选保留在详细接口。 */

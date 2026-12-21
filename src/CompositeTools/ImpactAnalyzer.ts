@@ -716,7 +716,7 @@ export class ImpactAnalyzer {
   private generateRecommendations(
     symbolName: string,
     targetFile: string,
-    riskLevel: ImpactReport['riskLevel'],
+    riskLevel: 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL' | 'UNKNOWN',
     affected: string[],
     referencesCount: number,
     assessment: QueryAssessment,
@@ -750,7 +750,7 @@ export class ImpactAnalyzer {
     if (hasPersistence && (riskLevel === 'HIGH' || riskLevel === 'CRITICAL')) {
       recs.push(`Split persistence layer from state/business logic to isolate data mutations and side effects.`);
     } else if (hasUI && (riskLevel === 'HIGH' || riskLevel === 'CRITICAL')) {
-      recs.push(`Isolate UI presentation components from domain services to reduce view-behavior coupling.`);
+      recs.push(`Decouple UI presentation components from domain logic using command patterns or event buses.`);
     } else if (affected.length >= 3) {
       recs.push(`Isolate high-impact callers (${affected.slice(0, 2).join(', ')}) with adapter layers or facade boundaries.`);
     } else {

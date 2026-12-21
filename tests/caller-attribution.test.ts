@@ -9,6 +9,7 @@ import { RoslynAdapter } from '../src/Adapters/RoslynAdapter.js';
 import { WINCODE_VERSION, getDefaultConfig } from '../src/Core/Config.js';
 import { ResourceManager } from '../src/Core/ResourceManager.js';
 import { CodeQueryError } from '../src/Core/CodeQueries.js';
+import { ToolRouter } from '../src/Core/ToolRouter.js';
 import type { FindReferencesResult } from '../src/Core/CodeQueries.js';
 
 const roslynSymbols = {
@@ -93,6 +94,52 @@ it('ImpactAnalyzer falls back to conservative path naming when callers are unava
   assert.ok(impact.recommendations.some(rec => rec.startsWith('Run affected tests first: tests/order.test.ts, spec/order.spec.ts')));
 });
 
+it('ImpactAnalyzer does not report the same test file twice when semantic and path detection overlap', async () => {
+  const queries: any = {
+    ...roslynSymbols,
+    findImpactReferencesDetailed: async () => ({
+      symbolName: 'Save', source: 'roslyn', totalReferences: 3, queryComplete: true, truncated: false, limitations: [],
+      callers: [
+        { id: 0, name: 'Save_Rejects_Invalid', kind: 'method', file: 'tests/OrderServiceTests.cs', line: 23, column: 6, referenceCount: 1, isTest: true },
+      ],
+      references: [
+        // 已归属的测试方法引用 + 同文件无法归属的引用（如 doc-comment cref），同文件不得重复报告。
+        { symbolName: 'Save', project: 'App.csproj', file: 'tests/OrderServiceTests.cs', line: 23, column: 9, preview: 'service.Save();', referenceKind: 'call', callerId: 0 },
+        { symbolName: 'Save', project: 'App.csproj', file: 'tests/OrderServiceTests.cs', line: 4, column: 30, preview: '/// <see cref="OrderService.Save"/>', referenceKind: 'reference' },
+        { symbolName: 'Save', project: 'App.csproj', file: 'tests/OrderLegacyTests.cs', line: 9, column: 5, preview: 'service.Save();' },
+      ],
+    }),
+  };
+  const impact = await new ImpactAnalyzer(queries).analyzeImpact('Save');
+  assert.deepEqual(impact.affectedTests, [
+    { file: 'tests/OrderLegacyTests.cs', line: 9, references: 1, detectedBy: 'path' },
+    { name: 'Save_Rejects_Invalid', kind: 'method', file: 'tests/OrderServiceTests.cs', line: 23, references: 1, detectedBy: 'semantic-caller' },
+  ]);
+  assert.equal(impact.affectedTests.filter(test => test.file === 'tests/OrderServiceTests.cs').length, 1);
+});
+
+it('ToolRouter rejects invalid includeCallers usage before querying providers', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'wincode-router-args-'));
+  const config = getDefaultConfig(root);
+  config.adapters.flaui.enabled = false; config.adapters.repomix.useCli = false;
+  const router = new ToolRouter(config);
+  const location = { snapshotId: 'a'.repeat(32), project: 'App.csproj', file: 'Probe.cs', position: 24 };
+  try {
+    const rejects = (error: unknown, code: string) => error instanceof CodeQueryError && error.errorCode === code;
+    assert.throws(() => router.findCodeReferences('Save', undefined, undefined, undefined, undefined, 'yes' as any),
+      (error: unknown) => rejects(error, 'INVALID_ARGUMENT'), 'non-boolean includeCallers');
+    assert.throws(() => router.findCodeReferences('Save', undefined, undefined, undefined, undefined, true),
+      (error: unknown) => rejects(error, 'INVALID_ARGUMENT'), 'includeCallers without symbolLocation');
+    assert.throws(() => router.findCodeReferences('Save', undefined, undefined, undefined, 10),
+      (error: unknown) => rejects(error, 'INVALID_ARGUMENT'), 'limit without symbolLocation');
+    assert.throws(() => router.findCodeReferences('Save', undefined, undefined, location, undefined, true),
+      (error: unknown) => rejects(error, 'UNSUPPORTED_SYMBOL_LOCATION'), 'symbolLocation without a configured Roslyn provider');
+  } finally {
+    await router.dispose().catch(() => {});
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
 it('reference output trimming keeps caller identities and counts consistent with returned references', () => {
   const source: FindReferencesResult = {
     symbolName: 'Save', source: 'roslyn', totalReferences: 12, resolution: 'resolved', analysisCompleteness: 'incomplete',
@@ -163,6 +210,7 @@ rl.on('line', line => {
   if (r.symbolName === 'Broken') callers[0].referenceCount = 2;
   if (r.symbolName === 'BadCaller') callers[0].file = 42;
   if (r.symbolName === 'BadKind') references[0].referenceKind = 'runtime-dispatch';
+  if (r.symbolName === 'NullCaller') { references[0].callerId = null; callers.splice(0, 1); }
   console.log(JSON.stringify({ ...${JSON.stringify(base)}, id: r.id, ...(r.includeCallers === true ? { references, callers } : { references: references.map(({ referenceKind, callerId, ...rest }) => rest) }) }));
 });
 `);
@@ -183,6 +231,12 @@ rl.on('line', line => {
     const plain = await adapter.findReferencesDetailed('Save', 'Probe.cs', undefined, location, 100, false, false);
     assert.equal(plain.callers, undefined);
     assert.equal(plain.references[0].referenceKind, undefined);
+    // Host 的 callerId: null 必须归一为缺省字段，不能变成统计里的 "null" 键。
+    const nullCaller = await adapter.findReferencesDetailed('NullCaller', 'Probe.cs', undefined, location, 100, false, true);
+    assert.equal('callerId' in nullCaller.references[0]!, false);
+    assert.equal(nullCaller.references[0]!.referenceKind, 'call');
+    assert.deepEqual(nullCaller.references.map(reference => reference.callerId), [undefined, 1]);
+    assert.deepEqual(nullCaller.callers?.map(caller => caller.id), [1]);
     // The owned-process reaper waits on an unref'd timer; keep a referenced timer alive while the Host is killed.
     let timer: NodeJS.Timeout | undefined;
     for (const symbolName of ['Broken', 'BadCaller', 'BadKind']) {

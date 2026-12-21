@@ -349,7 +349,9 @@ export class RoslynAdapter implements CodeReferenceQuery, ContextCodeQuery {
               (!Number.isSafeInteger(item.callerId) || !callers!.some(caller => caller.id === item.callerId)))
             throw new CodeQueryError('HOST_PROTOCOL_ERROR', 'Reference caller does not match the caller list.');
         }
-        return { ...item, symbolName, lineKind: 'reference' } as unknown as SymbolReference;
+        // Host 对无法归属的引用输出 callerId: null；公共契约是缺省字段，归一后再交给统计与裁剪逻辑。
+        const { callerId, ...rest } = item;
+        return { ...rest, ...(callerId === null || callerId === undefined ? {} : { callerId }), symbolName, lineKind: 'reference' } as unknown as SymbolReference;
       });
       if (callers) {
         const counts = new Map<number, number>();

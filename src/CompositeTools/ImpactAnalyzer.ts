@@ -4,12 +4,14 @@ import {
   CodeReferenceQuery,
   CodeSymbol,
   SymbolReference,
+  SymbolCaller,
   LOCAL_TEXT_LIMITATIONS,
   computeTypeMatchStats,
   FindSymbolsResult,
   FindReferencesResult,
   type CodeSource,
   CodeQueryError,
+  type ReferenceKind,
   type SymbolLocation,
 } from '../Core/CodeQueries.js';
 import { WinCodeConfig } from '../Core/Config.js';
@@ -19,6 +21,30 @@ export interface AffectedComponent {
   file: string;
   references: number;
   sampleLines: number[];
+}
+
+/** Direct caller attributed by the semantic provider; text scans leave this empty. */
+export interface ImpactCaller {
+  name: string;
+  kind: string;
+  file: string;
+  line: number;
+  column?: number;
+  signature?: string;
+  containerName?: string;
+  references: number;
+  isTest: boolean;
+  referenceKinds?: ReferenceKind[];
+}
+
+/** Test targets hit by a direct reference; semantic-caller uses Roslyn attribution, path uses file naming. */
+export interface AffectedTest {
+  name?: string;
+  kind?: string;
+  file: string;
+  line?: number;
+  references: number;
+  detectedBy: 'semantic-caller' | 'path';
 }
 
 export interface ImpactReport {
@@ -32,6 +58,10 @@ export interface ImpactReport {
   referencesTruncated: boolean | null;
   affected: string[];
   affectedComponents: AffectedComponent[];
+  /** Direct callers with source locations; empty for local-text and legacy providers. */
+  callers: ImpactCaller[];
+  /** Direct references that land in test code; not proof that all relevant tests were found. */
+  affectedTests: AffectedTest[];
   riskLevel: 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL' | 'UNKNOWN';
   riskReason: string;
   confidence: 'HIGH' | 'MEDIUM' | 'UNCERTAIN';
@@ -62,6 +92,18 @@ interface QueryAssessment {
   limitations: string[];
 }
 
+/** Conservative path-only test detection for text scans and unattributed references. */
+function isTestFile(filePath: string): boolean {
+  const normalized = filePath.replace(/\\/g, '/');
+  const segments = normalized.split('/');
+  const directories = segments.slice(0, -1);
+  if (directories.some(segment => ['test', 'tests', '__tests__', 'spec', 'specs'].includes(segment.toLowerCase()) ||
+    /\.(tests?|specs?)$/i.test(segment))) return true;
+  const base = segments[segments.length - 1] ?? '';
+  const stem = base.replace(/\.[^.]+$/, '');
+  return /\.(test|spec)$/i.test(stem) || /Tests?$/.test(stem) || /[_-]tests?$/i.test(stem);
+}
+
 export class ImpactAnalyzer {
   private queries: CodeReferenceQuery;
   private config?: WinCodeConfig;
@@ -75,6 +117,12 @@ export class ImpactAnalyzer {
   private fileIdentity(file: string): string {
     const full = path.resolve(this.config?.workspaceRoot ?? process.cwd(), file.replace(/[\\/]/g, path.sep));
     return process.platform === 'win32' ? full.toLowerCase() : full;
+  }
+
+  /** Prefer the impact-specific semantic query when a provider supports caller attribution. */
+  private impactReferenceQuery() {
+    if (this.queries.findImpactReferencesDetailed) return this.queries.findImpactReferencesDetailed.bind(this.queries);
+    return this.queries.findReferencesDetailed?.bind(this.queries);
   }
 
   /**
@@ -94,10 +142,11 @@ export class ImpactAnalyzer {
     // 已选目标先由语义提供方核验快照和名称；禁止为了找回旧位置而先按名称自动重载。
     let selectedReferences: FindReferencesResult | undefined;
     if (location) {
-      if (!this.queries.findReferencesDetailed) {
+      const detailedReferences = this.impactReferenceQuery();
+      if (!detailedReferences) {
         throw new CodeQueryError('UNSUPPORTED_SYMBOL_LOCATION', 'This provider cannot validate an exact semantic location.');
       }
-      selectedReferences = await this.queries.findReferencesDetailed(rawTarget, location.file, operation, location, undefined, true);
+      selectedReferences = await detailedReferences(rawTarget, location.file, operation, location, undefined, true);
       if (selectedReferences.source !== 'roslyn') {
         throw new CodeQueryError('UNSUPPORTED_SYMBOL_LOCATION', 'Exact locations require the direct Roslyn provider.');
       }
@@ -248,15 +297,17 @@ export class ImpactAnalyzer {
     }
 
     let refs: SymbolReference[] = [];
+    let referenceCallers: SymbolCaller[] = [];
     let totalReferences: number | null = null;
     let referencesTruncated: boolean | null = null;
     // 精确 Roslyn 定位允许收集局部引用；风险/置信度仍保留 queryComplete=false 的 UNKNOWN 限制。
-    if (assessment.unique && (assessment.queryComplete || matchedSymbol?.location) && !assessment.truncated &&
-        typeof this.queries.findReferencesDetailed === 'function') {
-      const refRes: FindReferencesResult = selectedReferences ?? (matchedSymbol?.location ? await this.queries.findReferencesDetailed(
+    const detailedReferences = this.impactReferenceQuery();
+    if (assessment.unique && (assessment.queryComplete || matchedSymbol?.location) && !assessment.truncated && detailedReferences) {
+      const refRes: FindReferencesResult = selectedReferences ?? (matchedSymbol?.location ? await detailedReferences(
         matchedSymbol.name, matchedSymbol.file, operation, matchedSymbol.location
-      ) : await this.queries.findReferencesDetailed(matchedSymbol?.namePath ?? symbolName, matchedSymbol?.file, operation));
+      ) : await detailedReferences(matchedSymbol?.namePath ?? symbolName, matchedSymbol?.file, operation));
       refs = refRes.references || [];
+      referenceCallers = refRes.callers || [];
       // Roslyn counts the snapshot before slicing; an incomplete text scan only knows its returned matches.
       totalReferences = refRes.source === 'roslyn' || refRes.queryComplete ? refRes.totalReferences : null;
       referencesTruncated = refRes.truncated;
@@ -317,6 +368,8 @@ export class ImpactAnalyzer {
     const affected = affectedComponents.map((c) => c.name);
     const downstreamImpacts = Array.from(fileMap.values());
     const affectedFiles = downstreamImpacts.map(item => item.file);
+    const callers = this.buildCallers(referenceCallers, refs);
+    const affectedTests = this.buildAffectedTests(referenceCallers, refs);
 
     const { riskLevel, riskReason, confidence } = this.calculateRisk(
       symbolName,
@@ -336,7 +389,8 @@ export class ImpactAnalyzer {
       riskLevel,
       affected,
       referencesCount,
-      assessment
+      assessment,
+      affectedTests
     );
 
     const formattedReport = this.formatReport({
@@ -345,6 +399,8 @@ export class ImpactAnalyzer {
       totalReferences,
       referencesTruncated,
       affected,
+      callers,
+      affectedTests,
       riskLevel,
       recommendations,
       source: assessment.source,
@@ -365,6 +421,8 @@ export class ImpactAnalyzer {
       referencesTruncated,
       affected,
       affectedComponents,
+      callers,
+      affectedTests,
       riskLevel,
       riskReason,
       confidence,
@@ -379,6 +437,61 @@ export class ImpactAnalyzer {
       affectedFiles,
       downstreamImpacts,
     };
+  }
+
+  private buildCallers(providerCallers: SymbolCaller[], refs: SymbolReference[]): ImpactCaller[] {
+    const kindsByCaller = new Map<number, Set<ReferenceKind>>();
+    for (const reference of refs) {
+      if (reference.callerId === undefined || !reference.referenceKind) continue;
+      const kindSet = kindsByCaller.get(reference.callerId) ?? new Set<ReferenceKind>();
+      kindSet.add(reference.referenceKind);
+      kindsByCaller.set(reference.callerId, kindSet);
+    }
+    return providerCallers.map(caller => {
+      const kinds = kindsByCaller.get(caller.id);
+      return {
+        name: caller.name,
+        kind: caller.kind,
+        file: caller.file.replace(/\\/g, '/'),
+        line: caller.line,
+        ...(caller.column !== undefined ? { column: caller.column } : {}),
+        ...(caller.containerName ? { containerName: caller.containerName } : {}),
+        ...(caller.signature ? { signature: caller.signature } : {}),
+        references: caller.referenceCount,
+        isTest: caller.isTest,
+        ...(kinds && kinds.size > 0 ? { referenceKinds: Array.from(kinds) } : {}),
+      };
+    });
+  }
+
+  private buildAffectedTests(providerCallers: SymbolCaller[], refs: SymbolReference[]): AffectedTest[] {
+    const tests: AffectedTest[] = [];
+    const semanticCallerIds = new Set(providerCallers.map(caller => caller.id));
+    for (const caller of providerCallers) {
+      if (!caller.isTest) continue;
+      tests.push({
+        name: caller.name,
+        kind: caller.kind,
+        file: caller.file.replace(/\\/g, '/'),
+        line: caller.line,
+        references: caller.referenceCount,
+        detectedBy: 'semantic-caller',
+      });
+    }
+    // Text scans and unattributed references can only report test files by naming convention.
+    const pathCounts = new Map<string, { line?: number; count: number }>();
+    for (const reference of refs) {
+      if (reference.callerId !== undefined && semanticCallerIds.has(reference.callerId)) continue;
+      const file = reference.file.replace(/\\/g, '/');
+      if (!isTestFile(file)) continue;
+      const entry = pathCounts.get(file) ?? { line: reference.line, count: 0 };
+      entry.count++;
+      pathCounts.set(file, entry);
+    }
+    for (const [file, entry] of pathCounts) {
+      tests.push({ file, ...(entry.line ? { line: entry.line } : {}), references: entry.count, detectedBy: 'path' });
+    }
+    return tests.sort((a, b) => b.references - a.references || a.file.localeCompare(b.file) || (a.line ?? 0) - (b.line ?? 0));
   }
 
   private unresolvedReport(
@@ -412,6 +525,8 @@ export class ImpactAnalyzer {
       totalReferences: null,
       referencesTruncated: null,
       affected: [],
+      callers: [],
+      affectedTests: [],
       riskLevel,
       recommendations,
       source: assessment.source,
@@ -431,6 +546,8 @@ export class ImpactAnalyzer {
       referencesTruncated: null,
       affected: [],
       affectedComponents: [],
+      callers: [],
+      affectedTests: [],
       riskLevel,
       riskReason,
       confidence,
@@ -599,7 +716,8 @@ export class ImpactAnalyzer {
     riskLevel: 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL' | 'UNKNOWN',
     affected: string[],
     referencesCount: number,
-    assessment: QueryAssessment
+    assessment: QueryAssessment,
+    affectedTests: AffectedTest[] = []
   ): string[] {
     const recs: string[] = [];
 
@@ -642,6 +760,11 @@ export class ImpactAnalyzer {
       recs.push(`Run existing unit and regression tests to verify zero behavioral regressions.`);
     }
 
+    if (affectedTests.length > 0) {
+      const labels = affectedTests.slice(0, 3).map(test => test.name ? `${test.file}::${test.name}` : test.file);
+      recs.push(`Run affected tests first: ${labels.join(', ')}${affectedTests.length > 3 ? ` (+${affectedTests.length - 3} more)` : ''}.`);
+    }
+
     return recs;
   }
 
@@ -651,6 +774,8 @@ export class ImpactAnalyzer {
     totalReferences: number | null;
     referencesTruncated: boolean | null;
     affected: string[];
+    callers?: ImpactCaller[];
+    affectedTests?: AffectedTest[];
     riskLevel: string;
     recommendations: string[];
     source?: string;
@@ -712,6 +837,18 @@ export class ImpactAnalyzer {
 
     if (data.limitations && data.limitations.length > 0) {
       lines.push(``, `Limitations:`, data.limitations.map((l) => `- ${l}`).join('\n'));
+    }
+
+    if (data.callers && data.callers.length > 0) {
+      const shown = data.callers.slice(0, 20).map(caller =>
+        `- ${caller.containerName ? `${caller.containerName}.` : ''}${caller.name} (${caller.kind}, ${caller.file}:${caller.line}, ${caller.references} reference(s))`);
+      if (data.callers.length > 20) shown.push(`- (${data.callers.length - 20} more caller(s) omitted)`);
+      lines.push(``, `Callers:`, shown.join('\n'));
+    }
+
+    if (data.affectedTests && data.affectedTests.length > 0) {
+      lines.push(``, `Affected tests:`, data.affectedTests.map(test =>
+        `- ${test.file}${test.name ? `::${test.name}` : ''} (${test.references} reference(s), detected by ${test.detectedBy})`).join('\n'));
     }
 
     lines.push(``, `Recommended:`, `${recLines}`);

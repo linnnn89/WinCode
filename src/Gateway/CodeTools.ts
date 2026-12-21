@@ -155,9 +155,9 @@ export const CODE_TOOLS = [
   }, {
     execute: async (args, { router, signal }) => jsonResult(await router.findCodeSymbols(args.query, args.kind, signal), true),
   }),
-  defineTool<{ symbolName: string; relativePath?: string; symbolLocation?: SymbolLocation; limit?: number; maxOutputChars?: number }>({
+  defineTool<{ symbolName: string; relativePath?: string; symbolLocation?: SymbolLocation; limit?: number; includeCallers?: boolean; maxOutputChars?: number }>({
     name: 'wincode_find_references',
-    description: 'Queries references within the configured provider scope. For direct Roslyn pass a returned declaration location as symbolLocation and its name as symbolName; simple names return candidates without choosing a potentially ambiguous overload. Stale locations must be searched again. Zero or incomplete references do not imply safe deletion.',
+    description: 'Queries references within the configured provider scope. For direct Roslyn pass a returned declaration location as symbolLocation and its name as symbolName; simple names return candidates without choosing a potentially ambiguous overload. Stale locations must be searched again. includeCallers (Roslyn + symbolLocation) adds outer member attribution, referenceKind, callerId and an isTest-tagged callers summary; caller counts cover returned references only. Zero or incomplete references do not imply safe deletion.',
     inputSchema: {
       type: 'object', additionalProperties: true,
       properties: {
@@ -174,6 +174,10 @@ export const CODE_TOOLS = [
           type: 'integer', minimum: 1, maximum: 1000,
           description: 'Maximum returned Roslyn references, default 100. Requires symbolLocation; does not change local-text search or semantic coverage. totalReferences counts the known snapshot results, not just the returned entries.',
         },
+        includeCallers: {
+          type: 'boolean', default: false,
+          description: 'Roslyn + symbolLocation only. Adds callers[] (outer source member, kind, location, isTest, referenceCount over returned references) and referenceKind/callerId on each reference. Reference kinds are call, construct, inherit, attribute, type-use or reference; interface dispatch, reflection and delegates remain outside static coverage.',
+        },
         maxOutputChars: {
           type: 'integer', minimum: 2048, maximum: 32768, default: 8000,
           description: 'Budget for the entire formatted JSON text in UTF-16 characters, including escaping and metadata; not model tokens. Applies to both providers and may return fewer entries than limit. Check returnedReferences, totalReferences, truncated and outputOmissions.',
@@ -182,13 +186,21 @@ export const CODE_TOOLS = [
       required: ['symbolName'],
     },
   }, {
-    validate: args => { if (args.limit !== undefined && !args.symbolLocation) throw new Error('limit requires a Roslyn symbolLocation; search and select a declaration first.'); },
-    execute: async (args, { router, signal }) => referenceResponse(await router.findCodeReferences(
-      args.symbolName, args.relativePath, signal, args.symbolLocation, args.limit), args.maxOutputChars),
+    validate: args => {
+      if (args.includeCallers !== undefined && typeof args.includeCallers !== 'boolean') throw new Error('includeCallers must be a boolean.');
+      if (args.limit !== undefined && !args.symbolLocation) throw new Error('limit requires a Roslyn symbolLocation; search and select a declaration first.');
+      if (args.includeCallers && !args.symbolLocation) throw new Error('includeCallers requires a Roslyn symbolLocation; search and select a declaration first.');
+    },
+    execute: async (args, { router, signal }) => {
+      const parameters: [string, string | undefined, AbortSignal | undefined, SymbolLocation | undefined, number | undefined, boolean?] =
+        [args.symbolName, args.relativePath, signal, args.symbolLocation, args.limit];
+      if (args.includeCallers !== undefined) parameters.push(args.includeCallers);
+      return referenceResponse(await router.findCodeReferences(...parameters), args.maxOutputChars);
+    },
   }),
   defineTool<{ target: string; symbolLocation?: SymbolLocation }>({
     name: 'analyze_change_impact',
-    description: 'Estimates change blast radius from uniquely resolved symbols. Confidence depends on unique resolution and query completeness, not on provider alone. Zero or incomplete references yield UNKNOWN, never safe-to-delete.',
+    description: 'Estimates change blast radius from uniquely resolved symbols. Confidence depends on unique resolution and query completeness, not on provider alone. Zero or incomplete references yield UNKNOWN, never safe-to-delete. Reports direct callers[] and affectedTests[]; semantic caller attribution needs Roslyn, while text scans can only flag test files by path naming. Affected tests reflect returned references, not a complete dynamic test selection.',
     inputSchema: {
       type: 'object', additionalProperties: true,
       properties: {

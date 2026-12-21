@@ -337,7 +337,7 @@ internal sealed class WorkspaceSession : IDisposable
     }
 
     private static readonly HashSet<string> TestAttributeNames = new(StringComparer.Ordinal) {
-        "Fact", "Theory", "Test", "TestCase", "TestCaseSource", "TestFixture", "TestMethod", "DataTestMethod", "DataRow", "ClassData", "MemberData"
+        "Fact", "Theory", "Test", "TestCase", "TestCaseSource", "TestFixture", "TestClass", "TestMethod", "DataTestMethod", "DataRow", "ClassData", "MemberData"
     };
 
     private static string Clip(string? value, int maximum) =>
@@ -368,6 +368,23 @@ internal sealed class WorkspaceSession : IDisposable
         _ => null
     };
 
+    /// <summary>类型位置只认名称本体；泛型实参（如 Base&lt;IFoo&gt; 中的 IFoo）是独立的 type-use，不算构造/继承。</summary>
+    private static bool IsTypeNamePosition(TypeSyntax type, TextSpan span)
+    {
+        if (!type.Span.Contains(span)) return false;
+        var name = type;
+        while (true)
+        {
+            switch (name)
+            {
+                case QualifiedNameSyntax qualified: name = qualified.Right; continue;
+                case AliasQualifiedNameSyntax alias: name = alias.Name; continue;
+                case GenericNameSyntax generic when generic.TypeArgumentList.Span.Contains(span): return false;
+                default: return name.Span.Contains(span);
+            }
+        }
+    }
+
     /// <summary>仅按最内层语法位置区分引用类别；无法判定的成员引用保持 reference，不推断运行时分发。</summary>
     private static string ClassifyReferenceKind(SyntaxNode node, TextSpan span, ISymbol target)
     {
@@ -377,12 +394,14 @@ internal sealed class WorkspaceSession : IDisposable
             {
                 case InvocationExpressionSyntax invocation when invocation.Expression.Span.Contains(span) && target is (IMethodSymbol or IPropertySymbol or IEventSymbol):
                     return "call";
-                case ObjectCreationExpressionSyntax creation when creation.Type.Span.Contains(span):
+                case ObjectCreationExpressionSyntax creation when IsTypeNamePosition(creation.Type, span):
                     return "construct";
-                case ImplicitObjectCreationExpressionSyntax:
-                case ConstructorInitializerSyntax:
+                // target-typed new(x)/: base(x) 只有关键字位置是构造引用；参数里的符号引用继续向上归类。
+                case ImplicitObjectCreationExpressionSyntax implicitCreation when implicitCreation.NewKeyword.Span.Contains(span):
                     return "construct";
-                case BaseListSyntax:
+                case ConstructorInitializerSyntax initializer when initializer.ThisOrBaseKeyword.Span.Contains(span):
+                    return "construct";
+                case BaseListSyntax baseList when baseList.Types.Any(baseType => IsTypeNamePosition(baseType.Type, span)):
                     return "inherit";
                 case AttributeSyntax attribute when attribute.Name.Span.Contains(span):
                     return "attribute";
@@ -434,9 +453,10 @@ internal sealed class WorkspaceSession : IDisposable
         return false;
     }
 
-    /// <summary>把引用位置归属到外层成员并分类；同一文档只取一次语法根与语义模型。</summary>
+    /// <summary>把引用位置归属到外层成员并分类；同一文档只取一次语法根与语义模型。目标自身声明位置不产生 caller。</summary>
     private async Task<(string ReferenceKind, CallerBucket? Caller)> DescribeReferenceAsync(
         ReferenceLocation reference, ISymbol target,
+        HashSet<(string File, int Start, int Length)> definitionSites,
         Dictionary<Document, SyntaxNode?> roots, Dictionary<Document, SemanticModel?> models,
         Dictionary<ISymbol, CallerBucket> callers, List<CallerBucket> callerList, CancellationToken token)
     {
@@ -449,6 +469,9 @@ internal sealed class WorkspaceSession : IDisposable
         }
         if (syntaxRoot != null)
             referenceKind = ClassifyReferenceKind(syntaxRoot.FindNode(location.SourceSpan, findInsideTrivia: false, getInnermostNodeForTie: true), location.SourceSpan, target);
+        // FindReferencesAsync 会带回目标自身的声明位置；声明不是调用者，递归等真实自调用仍按外层成员归属。
+        if (definitionSites.Contains((reference.Document.FilePath ?? "", location.SourceSpan.Start, location.SourceSpan.Length)))
+            return (referenceKind, null);
         if (!models.TryGetValue(reference.Document, out var model))
         {
             model = await reference.Document.GetSemanticModelAsync(token);
@@ -461,8 +484,8 @@ internal sealed class WorkspaceSession : IDisposable
         {
             var description = DescribeCaller(caller);
             var source = caller.Locations.FirstOrDefault(item => item.IsInSource);
-            if (description == null || source?.SourceTree == null) return (referenceKind, null);
-            var file = Path.GetRelativePath(root, source.SourceTree.FilePath);
+            if (description == null || source?.SourceTree?.FilePath is not string sourceFile || sourceFile.Length == 0) return (referenceKind, null);
+            var file = Path.GetRelativePath(root, sourceFile);
             if (file.StartsWith("..", StringComparison.Ordinal) || Path.IsPathRooted(file)) return (referenceKind, null);
             file = file.Replace('\\', '/');
             var line = source.GetLineSpan().StartLinePosition;
@@ -530,6 +553,8 @@ internal sealed class WorkspaceSession : IDisposable
         var found = await SymbolFinder.FindReferencesAsync(symbol, solution, token);
         var locations = found.SelectMany(r => r.Locations).Where(r => r.Location.IsInSource)
             .DistinctBy(r => (r.Document.Id, r.Location.SourceSpan)).ToArray();
+        var definitionSites = new HashSet<(string File, int Start, int Length)>(
+            symbol.Locations.Where(l => l.IsInSource).Select(l => (l.SourceTree?.FilePath ?? "", l.SourceSpan.Start, l.SourceSpan.Length)));
         var references = new List<object>();
         var callerIndex = new Dictionary<ISymbol, CallerBucket>(SymbolEqualityComparer.Default);
         var callerList = new List<CallerBucket>();
@@ -546,7 +571,7 @@ internal sealed class WorkspaceSession : IDisposable
             var filePath = Path.GetRelativePath(root, location.Document.FilePath!);
             if (includeCallers)
             {
-                var described = await DescribeReferenceAsync(location, symbol, roots, models, callerIndex, callerList, token);
+                var described = await DescribeReferenceAsync(location, symbol, definitionSites, roots, models, callerIndex, callerList, token);
                 references.Add(new { project = projectPath, file = filePath, start = span.Start, length = span.Length,
                     line = lineSpan.Start.Line + 1, column = lineSpan.Start.Character + 1, preview = preview[..Math.Min(300, preview.Length)],
                     referenceKind = described.ReferenceKind, callerId = described.Caller?.Id });

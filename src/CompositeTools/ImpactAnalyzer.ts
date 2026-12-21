@@ -467,6 +467,7 @@ export class ImpactAnalyzer {
   private buildAffectedTests(providerCallers: SymbolCaller[], refs: SymbolReference[]): AffectedTest[] {
     const tests: AffectedTest[] = [];
     const semanticCallerIds = new Set(providerCallers.map(caller => caller.id));
+    const semanticFiles = new Set(providerCallers.filter(caller => caller.isTest).map(caller => this.fileIdentity(caller.file)));
     for (const caller of providerCallers) {
       if (!caller.isTest) continue;
       tests.push({
@@ -483,6 +484,8 @@ export class ImpactAnalyzer {
     for (const reference of refs) {
       if (reference.callerId !== undefined && semanticCallerIds.has(reference.callerId)) continue;
       const file = reference.file.replace(/\\/g, '/');
+      // 同一测试文件已由 semantic-caller 收录时不再追加 path 条目，避免一个文件重复出现。
+      if (semanticFiles.has(this.fileIdentity(file))) continue;
       if (!isTestFile(file)) continue;
       const entry = pathCounts.get(file) ?? { line: reference.line, count: 0 };
       entry.count++;
@@ -713,7 +716,7 @@ export class ImpactAnalyzer {
   private generateRecommendations(
     symbolName: string,
     targetFile: string,
-    riskLevel: 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL' | 'UNKNOWN',
+    riskLevel: ImpactReport['riskLevel'],
     affected: string[],
     referencesCount: number,
     assessment: QueryAssessment,
@@ -747,7 +750,7 @@ export class ImpactAnalyzer {
     if (hasPersistence && (riskLevel === 'HIGH' || riskLevel === 'CRITICAL')) {
       recs.push(`Split persistence layer from state/business logic to isolate data mutations and side effects.`);
     } else if (hasUI && (riskLevel === 'HIGH' || riskLevel === 'CRITICAL')) {
-      recs.push(`Decouple UI presentation components from domain logic using command patterns or event buses.`);
+      recs.push(`Isolate UI presentation components from domain services to reduce view-behavior coupling.`);
     } else if (affected.length >= 3) {
       recs.push(`Isolate high-impact callers (${affected.slice(0, 2).join(', ')}) with adapter layers or facade boundaries.`);
     } else {

@@ -245,10 +245,12 @@ export class ToolRouter {
   }
 
   /** 精确位置只属于 Roslyn；旧提供方收到该字段必须明确拒绝，不能忽略后再猜符号。 */
-  findCodeReferences(symbolName: string, relativePath?: string, signal?: AbortSignal, location?: SymbolLocation, limit?: number) {
+  findCodeReferences(symbolName: string, relativePath?: string, signal?: AbortSignal, location?: SymbolLocation, limit?: number, includeCallers?: boolean) {
+    if (includeCallers !== undefined && typeof includeCallers !== 'boolean') throw new CodeQueryError('INVALID_ARGUMENT', 'includeCallers must be a boolean.');
     if (limit !== undefined && !location) throw new CodeQueryError('INVALID_ARGUMENT', 'limit requires a Roslyn symbolLocation.');
+    if (includeCallers && !location) throw new CodeQueryError('INVALID_ARGUMENT', 'includeCallers requires a Roslyn symbolLocation.');
     if (location && !this.roslyn) throw new CodeQueryError('UNSUPPORTED_SYMBOL_LOCATION', 'Semantic analysis is not configured; local text search cannot accept a Roslyn symbolLocation.');
-    return this.runCode(signal, operation => this.roslyn ? this.roslyn.findReferencesDetailed(symbolName, relativePath, operation, location, limit) :
+    return this.runCode(signal, operation => this.roslyn ? this.roslyn.findReferencesDetailed(symbolName, relativePath, operation, location, limit, false, includeCallers === true) :
       this.text.findReferencesDetailed(symbolName, relativePath, operation));
   }
 

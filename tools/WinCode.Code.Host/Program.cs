@@ -76,7 +76,7 @@ internal static class Program
     /// reload 只需 id/operation，成功返回新的 ready/snapshot，调用者必须重新定位。
     /// cancel 使用 id/operation/targetId，确认仅说明取消已发出，目标请求仍有独立结果。
     /// symbols/references 的 timeoutMs 默认 30000、上限 60000；reload 默认/上限 120000，均至少 1，包含排队时间。
-    /// limit 为 1–1000、默认 100，只约束返回量。协作取消不等于进程级硬截止。
+    /// limit 为 1–1000、默认 100，只约束返回量；references 可选 includeCallers=true 返回外层成员归属、引用类别与测试标记，仅统计本次返回的引用。协作取消不等于进程级硬截止。
     /// </remarks>
     private static async Task<int> RunAsync(string root, string project, string configuration, string framework, string[] additionalInputs, CancellationToken ownerStopped)
     {

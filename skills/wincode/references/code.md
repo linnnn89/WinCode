@@ -27,8 +27,8 @@
 | `wincode_search_text` | `query`：非空白单行字面量（最长 256，不支持正则） | `scopePaths`：`1–20` 个字面文件或目录（默认全工作区）；`caseSensitive`：默认 `false`；`maxResults`：`1–200`（默认 50）；`maxOutputChars`：`2048–32768`（默认 8000） |
 | `wincode_file_outline` | `file`：工作区内字面文件路径 | `maxSymbols`：`1–200`（默认 100）；`maxOutputChars`：`2048–32768`（默认 8000） |
 | `wincode_find_code_symbol` | `query`：非空名称子串（忽略大小写，Roslyn 最长 256） | `kind`：符号类型（Roslyn 最长 128，区分大小写；`local-text` 忽略大小写）。不支持文件范围参数，单文件符号读取请用 `prepare_context` 的 `scopeFiles + symbol` |
-| `wincode_find_references` | `symbolName`：非空字符串 | `relativePath`：定义文件相对路径；`symbolLocation`：Roslyn 搜索返回的完整定位（`snapshotId`/`project`/`file`/`position` 均必填）；`limit`：Roslyn 条数 `1–1000`（默认 100，须配 `symbolLocation`）；`maxOutputChars`：`2048–32768`（默认 8000） |
-| `analyze_change_impact` | `target`：非空符号名 | `symbolLocation`：搜索返回的完整定位（提供时 `target` 须为该符号的简单名称）；公布别名 `wincode_analyze_change_impact` |
+| `wincode_find_references` | `symbolName`：非空字符串 | `relativePath`：定义文件相对路径；`symbolLocation`：Roslyn 搜索返回的完整定位（`snapshotId`/`project`/`file`/`position` 均必填）；`limit`：Roslyn 条数 `1–1000`（默认 100，须配 `symbolLocation`）；`includeCallers`：Roslyn 布尔开关（默认 `false`，须配 `symbolLocation`），附加外层调用者 `callers[]`、引用类别 `referenceKind` 与测试标记 `isTest`，计数只覆盖本次返回的引用；`maxOutputChars`：`2048–32768`（默认 8000） |
+| `analyze_change_impact` | `target`：非空符号名 | `symbolLocation`：搜索返回的完整定位（提供时 `target` 须为该符号的简单名称）；结果含直接 `callers[]` 与 `affectedTests[]`（Roslyn 语义归属；文本模式只按测试文件路径命名判定），不改变风险/置信度规则，也不代表动态测试选择的完整清单；公布别名 `wincode_analyze_change_impact` |
 | `wincode_plan_refactoring` | `target`、`goal`：非空字符串 | `symbolLocation`：同影响分析 |
 | `wincode_safe_move_to_trash` | `filePath`：工作区内普通文件相对路径 | `reason`：移动原因说明；经原生 Windows 助手校验句柄后移入本地回收目录，仅在用户明确授权移除文件时调用 |
 

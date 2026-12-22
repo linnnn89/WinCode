@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { contractHash, toolsContractHash } from '../src/Gateway/Protocol.js';
@@ -16,9 +18,15 @@ async function verify() {
   try {
     // check.mjs runs this after parallel regression, so native startup does not compete with its test workers.
     const { resolveTrayEndpoint } = await import(pathToFileURL(path.join(repo, 'dist/Gateway/TrayClient.js')).href);
+    // 冷启动预热：刚发布的 .NET 可执行文件在 CI 首次执行可能被 Defender 扫描拖过生产 3 秒超时（631f8ba 记录过 3049 ms 的失败）。
+    // 先不计时地启动同一文件一次，让验收仍按生产 resolver 的原合同执行；不放宽超时、断言，也不重试。
+    const trayExecutable = path.join(repo, 'tools/WinCode.Tray/bin/Release/net10.0-windows/win-x64/publish/WinCode.Tray.exe');
+    const warmupStarted = performance.now();
+    await promisify(execFile)(trayExecutable, ['--endpoint'], { windowsHide: true, timeout: 30000, maxBuffer: 4096 }).catch(() => undefined);
+    const warmupMs = performance.now() - warmupStarted;
     const endpointStarted = performance.now();
     assert.match(await resolveTrayEndpoint(new AbortController().signal), /^WinCode\.Tray\.v1\.S-1-/);
-    const trayEndpoint = { verified: true, durationMs: performance.now() - endpointStarted };
+    const trayEndpoint = { verified: true, durationMs: performance.now() - endpointStarted, warmupMs };
     const lines = Array.from({ length: 60 }, (_, index) => index === 49 ?
       'export function RuntimeProbeTarget() { return "RUNTIME_TARGET_BODY"; }' : `// padding ${index + 1}`);
     await fs.writeFile(path.join(root, 'Target.ts'), lines.join('\n'));

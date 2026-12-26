@@ -25,7 +25,7 @@ export interface UiSourceEvidence {
   nodes: Array<{
     nodeId: number;
     status: 'single-candidate' | 'ambiguous' | 'not-found' | 'unsupported';
-    reason: 'literal-match' | 'multiple-literal-candidates' | 'missing-automation-id' |
+    reason: 'literal-match' | 'x-name-fallback-match' | 'multiple-literal-candidates' | 'missing-automation-id' |
       'possibly-truncated-id' | 'unsupported-id-value' | 'incomplete-file-scan' |
       'no-literal-match' | 'no-literal-match-with-unsupported-declarations';
     candidates: UiSourceCandidate[];
@@ -49,6 +49,18 @@ function checkCancelled(signal?: AbortSignal): void {
   if (signal?.aborted) throw new AbortError();
 }
 
+const XAML_DECLARATION_ATTRIBUTES = new Set([
+  'Command', 'CommandParameter', 'Click', 'Text', 'IsEnabled',
+  'IsChecked', 'SelectedItem', 'SelectedIndex', 'ItemsSource', 'Visibility',
+  'Checked', 'Unchecked', 'SelectionChanged',
+]);
+
+function extractDeclarations(attributes: Record<string, string>): Record<string, string> {
+  return Object.fromEntries(Object.entries(attributes)
+    .filter(([name]) => XAML_DECLARATION_ATTRIBUTES.has(name))
+    .map(([name, value]) => [name, value.slice(0, 256)]));
+}
+
 /** Literal declaration search, deliberately not a XAML evaluator or runtime identity resolver. */
 export async function mapUiSources(
   workspaceRoot: string, candidateFiles: string[], tree: UiNode, signal?: AbortSignal, textQueries?: string[]
@@ -64,9 +76,11 @@ export async function mapUiSources(
       'Candidates refer only to supplied files; no runtime build/source identity has been verified.',
       'Literal start-tag attributes only; namespaces, resources, templates, property elements and Binding/DataContext are not evaluated.',
       'AutomationId is not globally unique. One source declaration can produce multiple runtime controls.',
+      'x:Name/Name fallback matches are heuristic; WPF/WinUI AutomationId precedence and runtime naming scopes are not evaluated.',
     ],
   };
   const declarations = new Map<string, UiSourceCandidate[]>();
+  const fallbackDeclarations = new Map<string, UiSourceCandidate[]>();
   const deadline = Date.now() + 2000;
   const checkpoint = () => {
     checkCancelled(signal);
@@ -147,16 +161,25 @@ export async function mapUiSources(
           result.declarationCoverage.unsupportedDeclarations++;
           continue;
         }
-        if (!id) continue;
-        result.declarationCoverage.literalIds++;
-        const hits = declarations.get(id) || [];
-        hits.push({ file: relativeFile, line, element, fileSha256, automationId: id,
-          snippet: tag.slice(0, 600),
-          declarations: Object.fromEntries(Object.entries(attributes)
-            .filter(([name]) => ['Command', 'CommandParameter', 'Click', 'Text', 'IsEnabled'].includes(name))
-            .map(([name, value]) => [name, value.slice(0, 256)])),
-        });
-        declarations.set(id, hits);
+        if (id) {
+          result.declarationCoverage.literalIds++;
+          const hits = declarations.get(id) || [];
+          hits.push({ file: relativeFile, line, element, fileSha256, automationId: id,
+            snippet: tag.slice(0, 600),
+            declarations: extractDeclarations(attributes),
+          });
+          declarations.set(id, hits);
+          continue;
+        }
+        const fallbackId = attributes['x:Name'] ?? attributes['Name'];
+        if (fallbackId && fallbackId.length < 256 && !/[&{}]/.test(fallbackId)) {
+          const hits = fallbackDeclarations.get(fallbackId) || [];
+          hits.push({ file: relativeFile, line, element, fileSha256, automationId: fallbackId,
+            snippet: tag.slice(0, 600),
+            declarations: extractDeclarations(attributes),
+          });
+          fallbackDeclarations.set(fallbackId, hits);
+        }
       }
       result.files.push({ file: relativeFile, status: 'scanned-literals' });
     } catch (error) {
@@ -172,10 +195,13 @@ export async function mapUiSources(
     const node = pending.pop()!;
     const id = node.automationId;
     const supported = Boolean(id && id.length < 256 && !/[&{}]/.test(id));
-    const hits = supported ? declarations.get(id!) || [] : [];
+    const explicitHits = supported ? declarations.get(id!) || [] : [];
+    const fallbackHits = supported && !explicitHits.length ? fallbackDeclarations.get(id!) || [] : [];
+    const hits = explicitHits.length ? explicitHits : fallbackHits;
+    const isFallback = !explicitHits.length && fallbackHits.length > 0;
     const reason = !id ? 'missing-automation-id' : id.length >= 256 ? 'possibly-truncated-id'
       : !supported ? 'unsupported-id-value' : hits.length > 1 ? 'multiple-literal-candidates'
-      : hits.length ? 'literal-match' : !result.fileScanComplete ? 'incomplete-file-scan'
+      : hits.length ? (isFallback ? 'x-name-fallback-match' : 'literal-match') : !result.fileScanComplete ? 'incomplete-file-scan'
       : result.declarationCoverage.unsupportedDeclarations > 0 ? 'no-literal-match-with-unsupported-declarations'
       : 'no-literal-match';
     if (id) result.coverage.nodesWithAutomationId++;

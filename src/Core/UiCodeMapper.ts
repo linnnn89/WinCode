@@ -11,7 +11,7 @@ export interface UiCodeCandidate {
   line: number;
   snippet: string;
   fileSha256: string;
-  kind: 'declaration' | 'assignment';
+  kind: 'declaration' | 'assignment' | 'mvvm-convention';
   identifier: string;
   relatedSymbol?: string;
   nextRequest: { workspacePath?: string; task: string; scopeFiles: string[]; symbol?: string; lineRanges?: { file: string; startLine: number; endLine: number }[] };
@@ -50,6 +50,44 @@ export function validateCandidateCodeFiles(value: unknown): asserts value is str
   }
 }
 
+const EVENT_ATTRIBUTES = new Set(['Click', 'Checked', 'Unchecked', 'SelectionChanged']);
+const BINDING_ATTRIBUTES = new Set([
+  'Command', 'CommandParameter', 'IsEnabled', 'Text',
+  'IsChecked', 'SelectedItem', 'SelectedIndex', 'ItemsSource', 'Visibility',
+]);
+const STATEMENT_KEYWORDS = /^(?:return|await|throw|yield|case|using|namespace|class|struct|interface|enum)$/;
+const DECLARATION_PREFIX = /^(?:(?:public|private|protected|internal|static|readonly|virtual|override|sealed|async|partial|new|required)\s+)*[A-Za-z_][A-Za-z0-9_.<>?,\[\]]*\s*$/;
+
+function extractBindingIdentifier(value: string): string | undefined {
+  if (value.length >= 256 || !value.startsWith('{') || !value.endsWith('}')) return undefined;
+  const inner = value.slice(1, -1).trim();
+  // Reject nested markup extensions such as RelativeSource={...} or embedded {...} expressions.
+  if (!inner || /[{}]/.test(inner)) return undefined;
+  const match = /^(?:Binding|x:Bind)\s+([\s\S]+)$/.exec(inner);
+  if (!match) return undefined;
+  let pathExpr = match[1].split(',', 1)[0].trim();
+  const pathAssign = /^Path\s*=\s*(.+)$/.exec(pathExpr);
+  if (pathAssign) pathExpr = pathAssign[1].trim();
+  if (!/^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$/.test(pathExpr)) return undefined;
+  const leaf = pathExpr.split('.').pop()!;
+  return leaf.length <= 128 && !isCSharpKeyword(leaf) ? leaf : undefined;
+}
+
+function hasAdjacentAttribute(lines: string[], index: number, leftRaw: string, attrName: 'RelayCommand' | 'ObservableProperty'): boolean {
+  const attrPattern = new RegExp(`\\[[^\\]]*\\b${attrName}(?:Attribute)?\\b[^\\]]*\\]`);
+  if (attrPattern.test(leftRaw)) return true;
+  for (let prev = index - 1; prev >= 0 && index - prev <= 8; prev--) {
+    const trimmed = lines[prev].trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+      if (attrPattern.test(trimmed)) return true;
+      continue;
+    }
+    break;
+  }
+  return false;
+}
+
 /** Closed-file textual navigation. It neither evaluates bindings nor establishes runtime causality. */
 export async function mapUiCodeCandidates(
   workspaceRoot: string, candidateCodeFiles: string[], sourceEvidence: UiSourceEvidence, signal?: AbortSignal, workspacePath?: string
@@ -64,7 +102,7 @@ export async function mapUiCodeCandidates(
       'Only explicit candidateCodeFiles are searched; missing matches do not establish absence.',
       'Bindings, DataContext, templates and runtime/source build identity are not resolved. A disabled state does not prove a CanExecute cause.',
       'C# matches are declaration/assignment text candidates, not semantic references. Constructor arguments do not prove command execution.',
-      'Multiline or complex declarations, generated properties and preprocessor conditions are not evaluated.',
+      'Multiline or complex declarations and preprocessor conditions are not evaluated; CommunityToolkit.Mvvm [RelayCommand]/[ObservableProperty] matches are naming-convention candidates only.',
       'Interpolated raw strings or interpolation nesting beyond the reported limit make that file unsupported.',
     ],
   };
@@ -78,12 +116,12 @@ export async function mapUiCodeCandidates(
   for (const node of sourceEvidence.nodes) {
     if (node.candidateCount > 1 || node.status === 'ambiguous') ambiguousXaml.add(node.nodeId);
     for (const xaml of node.candidates) for (const [attribute, value] of Object.entries(xaml.declarations)) {
-      if (!['Click', 'Command', 'CommandParameter', 'IsEnabled', 'Text'].includes(attribute)) continue;
-      if (attribute !== 'Click' && attribute !== 'Command' && !value.startsWith('{')) continue;
+      if (!EVENT_ATTRIBUTES.has(attribute) && !BINDING_ATTRIBUTES.has(attribute)) continue;
+      if (!EVENT_ATTRIBUTES.has(attribute) && attribute !== 'Command' && !value.startsWith('{')) continue;
       result.evaluatedClues++;
       if (result.clues.length >= result.limits.maxClues) { result.truncated = true; continue; }
-      const identifier = attribute === 'Click' ? /^[A-Za-z_][A-Za-z0-9_]*$/.exec(value)?.[0]
-        : /^\{Binding\s+(?:Path\s*=\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*\}$/.exec(value)?.[1];
+      const identifier = EVENT_ATTRIBUTES.has(attribute) ? /^[A-Za-z_][A-Za-z0-9_]*$/.exec(value)?.[0]
+        : extractBindingIdentifier(value);
       result.clues.push({ nodeId: node.nodeId, xaml: { file: xaml.file, line: xaml.line, attribute, value },
         identifier: identifier && identifier.length <= 128 && value.length < 256 ? identifier : undefined,
         status: identifier && identifier.length <= 128 && value.length < 256 ? 'not-found-in-candidates' : 'unsupported',
@@ -92,7 +130,28 @@ export async function mapUiCodeCandidates(
     }
   }
   const identifiers = new Set(result.clues.flatMap(clue => clue.identifier ? [clue.identifier] : []));
+  const relayMethodToCommand = new Map<string, string[]>();
+  const observableFieldToProp = new Map<string, string[]>();
+  const registerConvention = (map: Map<string, string[]>, key: string, targetId: string) => {
+    const list = map.get(key) || [];
+    if (!list.includes(targetId)) list.push(targetId);
+    map.set(key, list);
+  };
+  for (const id of identifiers) {
+    if (id.endsWith('Command') && id.length > 'Command'.length) {
+      const stem = id.slice(0, -'Command'.length);
+      registerConvention(relayMethodToCommand, stem, id);
+      registerConvention(relayMethodToCommand, `${stem}Async`, id);
+    }
+    if (/^[A-Z]/.test(id)) {
+      const camel = id[0].toLowerCase() + id.slice(1);
+      registerConvention(observableFieldToProp, `_${camel}`, id);
+      registerConvention(observableFieldToProp, camel, id);
+      registerConvention(observableFieldToProp, `m_${camel}`, id);
+    }
+  }
   const matches = new Map<string, UiCodeCandidate[]>();
+  const mvvmMatches = new Map<string, UiCodeCandidate[]>();
   let matchedCandidates = 0;
   const root = await fs.realpath(workspaceRoot);
   let remainingBytes = result.limits.maxTotalBytes;
@@ -147,28 +206,66 @@ export async function mapUiCodeCandidates(
         const line = lines[index];
         if (line.length > 2000) { partial = true; continue; }
         for (const token of line.matchAll(/\b[A-Za-z_][A-Za-z0-9_]*\b/g)) {
-          const identifier = token[0];
-          if (!identifiers.has(identifier)) continue;
-          const left = line.slice(0, token.index).split(/[;{}]/).pop()!.trim();
-          const right = line.slice(token.index! + identifier.length);
-          const declaration = /^[\s]*(?:\(|\{|=>|[=;])/.test(right) &&
-            /^(?:(?:public|private|protected|internal|static|readonly|virtual|override|sealed|async|partial|new|required)\s+)*[A-Za-z_][A-Za-z0-9_.<>?,\[\]]*\s*$/.test(left) &&
-            !/^(?:return|await|throw|yield|case|using|namespace|class|struct|interface|enum)$/.test(left);
-          const assignment = /^\s*=(?!=|>)/.test(right);
-          if (!declaration && !assignment) continue;
-          const argument = assignment ? /^\s*=\s*new\s+(?:[A-Za-z_][A-Za-z0-9_]*\.)*[A-Za-z_][A-Za-z0-9_]*(?:<[^;(){}]*>)?\s*\(\s*(?:this\.)?([A-Za-z_][A-Za-z0-9_]*)\s*(?=[,)])/.exec(right)?.[1] : undefined;
-          const relatedSymbol = argument && argument.length <= 128 && !isCSharpKeyword(argument) ? argument : undefined;
-          const candidate: UiCodeCandidate = {
-            file: relativeFile, line: index + 1, snippet: rawLines[index].slice(Math.max(0, token.index! - 80), token.index! + 320),
-            fileSha256, kind: declaration ? 'declaration' : 'assignment', identifier, relatedSymbol,
-            nextRequest: { ...(workspacePath && { workspacePath }), task: 'Inspect this source candidate; runtime binding identity is unverified.', scopeFiles: [relativeFile],
-              // A constructor argument can be a local delegate or shadowed name. Inspect the assignment first.
-              lineRanges: [{ file: relativeFile, startLine: index + 1, endLine: index + 1 }],
-            },
-          };
-          const list = matches.get(identifier) || []; list.push(candidate); matches.set(identifier, list);
-          matchedCandidates++;
-          if (matchedCandidates >= result.limits.maxCandidates) { partial = true; break; }
+          const symbolName = token[0];
+          const isDirect = identifiers.has(symbolName);
+          const relayTargets = relayMethodToCommand.get(symbolName);
+          const observableTargets = observableFieldToProp.get(symbolName);
+          if (!isDirect && !relayTargets && !observableTargets) continue;
+          const leftRaw = line.slice(0, token.index).split(/[;{}]/).pop()!.trim();
+          const left = leftRaw.replace(/^(?:\[[^\]]*\]\s*)+/, '').trim();
+          const right = line.slice(token.index! + symbolName.length);
+          const validDeclPrefix = DECLARATION_PREFIX.test(left) && !STATEMENT_KEYWORDS.test(left);
+          if (isDirect) {
+            const declaration = /^[\s]*(?:\(|\{|=>|[=;])/.test(right) && validDeclPrefix;
+            const assignment = /^\s*=(?!=|>)/.test(right);
+            if (declaration || assignment) {
+              const argument = assignment ? /^\s*=\s*new\s+(?:[A-Za-z_][A-Za-z0-9_]*\.)*[A-Za-z_][A-Za-z0-9_]*(?:<[^;(){}]*>)?\s*\(\s*(?:this\.)?([A-Za-z_][A-Za-z0-9_]*)\s*(?=[,)])/.exec(right)?.[1] : undefined;
+              const relatedSymbol = argument && argument.length <= 128 && !isCSharpKeyword(argument) ? argument : undefined;
+              const candidate: UiCodeCandidate = {
+                file: relativeFile, line: index + 1, snippet: rawLines[index].slice(Math.max(0, token.index! - 80), token.index! + 320),
+                fileSha256, kind: declaration ? 'declaration' : 'assignment', identifier: symbolName, relatedSymbol,
+                nextRequest: { ...(workspacePath && { workspacePath }), task: 'Inspect this source candidate; runtime binding identity is unverified.', scopeFiles: [relativeFile],
+                  // A constructor argument can be a local delegate or shadowed name. Inspect the assignment first.
+                  lineRanges: [{ file: relativeFile, startLine: index + 1, endLine: index + 1 }],
+                },
+              };
+              const list = matches.get(symbolName) || []; list.push(candidate); matches.set(symbolName, list);
+              matchedCandidates++;
+              if (matchedCandidates >= result.limits.maxCandidates) { partial = true; break; }
+            }
+          }
+          if (relayTargets && validDeclPrefix && /^\s*(?:<[^;{}()]+>\s*)?\(/.test(right) &&
+            hasAdjacentAttribute(lines, index, leftRaw, 'RelayCommand')) {
+            for (const targetId of relayTargets) {
+              const candidate: UiCodeCandidate = {
+                file: relativeFile, line: index + 1, snippet: rawLines[index].slice(Math.max(0, token.index! - 80), token.index! + 320),
+                fileSha256, kind: 'mvvm-convention', identifier: targetId, relatedSymbol: symbolName,
+                nextRequest: { ...(workspacePath && { workspacePath }), task: 'Inspect this CommunityToolkit.Mvvm convention candidate; generated code and runtime binding identity are unverified.',
+                  scopeFiles: [relativeFile], lineRanges: [{ file: relativeFile, startLine: index + 1, endLine: index + 1 }],
+                },
+              };
+              const list = mvvmMatches.get(targetId) || []; list.push(candidate); mvvmMatches.set(targetId, list);
+              matchedCandidates++;
+              if (matchedCandidates >= result.limits.maxCandidates) { partial = true; break; }
+            }
+            if (partial) break;
+          }
+          if (observableTargets && validDeclPrefix && /^\s*[;=]/.test(right) &&
+            hasAdjacentAttribute(lines, index, leftRaw, 'ObservableProperty')) {
+            for (const targetId of observableTargets) {
+              const candidate: UiCodeCandidate = {
+                file: relativeFile, line: index + 1, snippet: rawLines[index].slice(Math.max(0, token.index! - 80), token.index! + 320),
+                fileSha256, kind: 'mvvm-convention', identifier: targetId, relatedSymbol: symbolName,
+                nextRequest: { ...(workspacePath && { workspacePath }), task: 'Inspect this CommunityToolkit.Mvvm convention candidate; generated code and runtime binding identity are unverified.',
+                  scopeFiles: [relativeFile], lineRanges: [{ file: relativeFile, startLine: index + 1, endLine: index + 1 }],
+                },
+              };
+              const list = mvvmMatches.get(targetId) || []; list.push(candidate); mvvmMatches.set(targetId, list);
+              matchedCandidates++;
+              if (matchedCandidates >= result.limits.maxCandidates) { partial = true; break; }
+            }
+            if (partial) break;
+          }
         }
       }
       if (partial) result.truncated = true;
@@ -182,15 +279,20 @@ export async function mapUiCodeCandidates(
   result.fileScanComplete = result.files.length > 0 && result.files.every(file => file.status === 'scanned-literals');
   for (const clue of result.clues) {
     if (!clue.identifier) continue;
-    const candidates = matches.get(clue.identifier) || [];
+    const direct = matches.get(clue.identifier) || [];
+    const convention = direct.length ? [] : (mvvmMatches.get(clue.identifier) || []);
+    const candidates = direct.length ? direct : convention;
+    const isConvention = !direct.length && convention.length > 0;
     const ambiguous = ambiguousXaml.has(clue.nodeId) || candidates.filter(item => item.kind === 'declaration').length > 1 ||
-      new Set(candidates.map(item => item.file)).size > 1 || candidates.filter(item => item.kind === 'assignment').length > 1;
+      new Set(candidates.map(item => item.file)).size > 1 || candidates.filter(item => item.kind === 'assignment').length > 1 ||
+      candidates.filter(item => item.kind === 'mvvm-convention').length > 1;
     clue.candidateCount = candidates.length;
     clue.candidates = candidates.slice(0, 5);
     clue.searchComplete = result.fileScanComplete && sourceEvidence.fileScanComplete && !sourceEvidence.truncated;
     clue.status = ambiguous ? 'ambiguous' : candidates.length ? 'candidate' : 'not-found-in-candidates';
-    clue.reason = ambiguous ? 'multiple-source-candidates' : candidates.length ? 'literal-identifier-candidate' :
-      clue.searchComplete ? 'no-match-in-explicit-candidates' : 'incomplete-candidate-scan';
+    clue.reason = ambiguous ? 'multiple-source-candidates'
+      : candidates.length ? (isConvention ? 'mvvm-generator-convention-candidate' : 'literal-identifier-candidate')
+      : clue.searchComplete ? 'no-match-in-explicit-candidates' : 'incomplete-candidate-scan';
     if (candidates.length > 5) result.truncated = true;
   }
   result.omittedClueCount = result.evaluatedClues - result.clues.length;

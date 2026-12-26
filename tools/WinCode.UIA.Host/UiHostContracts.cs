@@ -14,15 +14,20 @@ using FlaUI.UIA3;
 
 namespace WinCode.UIA.Host;
 
+[JsonSourceGenerationOptions(
+    PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
+    DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+    WriteIndented = false)]
+[JsonSerializable(typeof(InspectRequest))]
+[JsonSerializable(typeof(InspectResponse))]
+[JsonSerializable(typeof(QueryResultDto))]
+[JsonSerializable(typeof(UiNodeDto))]
+internal sealed partial class HostJsonContext : JsonSerializerContext { }
+
 /// <summary>同一协议的 JSON 选项；入口和树预算计算必须一致。</summary>
 internal static class HostJson
 {
-    internal static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
-        WriteIndented = false
-    };
+    internal static readonly JsonSerializerOptions JsonOptions = HostJsonContext.Default.Options;
 }
 
 public class InspectRequest
@@ -123,6 +128,18 @@ public class InspectResponse
     public string? ScreenshotPngBase64 { get; set; }
     public string? AnnotatedPngBase64 { get; set; }
     public List<CandidateWindowDto>? CandidateWindows { get; set; }
+    public string? FrameworkHint { get; set; }
+    public string? ProviderDiagnostic { get; set; }
+    public UiTimingsDto? Timings { get; set; }
+}
+
+public class UiTimingsDto
+{
+    public int? WindowResolveMs { get; set; }
+    public int? ScopeAndSearchMs { get; set; }
+    public int? TreeReadMs { get; set; }
+    public int? CaptureMs { get; set; }
+    public int HostTotalMs { get; set; }
 }
 
 public class UiNodeDto

@@ -35,6 +35,33 @@ UiPropertyEvidence.Read("enabled", new BoolProperty(true, new Exception("disappe
 Check(observed == null && issues.SequenceEqual(new[]{"enabled:error"}));
 try { UiPropertyEvidence.Read("enabled", new BoolProperty(true, new OperationCanceledException()), _ => {}, issues); throw new Exception("cancel swallowed"); }
 catch (OperationCanceledException) { passed++; }
+// Cached COM property evidence honesty: sentinel/null -> unsupported, false -> false, throw -> error, cancel -> rethrow.
+var sentinel = new object();
+observed = null; issues.Clear();
+UiPropertyEvidence.ReadCached("enabled", () => sentinel, sentinel, Convert.ToBoolean, v => observed = v, issues);
+Check(observed == null && issues.SequenceEqual(new[]{"enabled:unsupported"}));
+observed = null; issues.Clear();
+UiPropertyEvidence.ReadCached("enabled", () => null, sentinel, Convert.ToBoolean, v => observed = v, issues);
+Check(observed == null && issues.SequenceEqual(new[]{"enabled:unsupported"}));
+observed = null; issues.Clear();
+UiPropertyEvidence.ReadCached("enabled", () => false, sentinel, Convert.ToBoolean, v => observed = v, issues);
+Check(observed == false && issues.Count == 0);
+observed = null; issues.Clear();
+UiPropertyEvidence.ReadCached("enabled", () => throw new Exception("com failed"), sentinel, Convert.ToBoolean, v => observed = v, issues);
+Check(observed == null && issues.SequenceEqual(new[]{"enabled:error"}));
+try { UiPropertyEvidence.ReadCached("enabled", () => throw new OperationCanceledException(), sentinel, Convert.ToBoolean, _ => {}, issues); throw new Exception("cached cancel swallowed"); }
+catch (OperationCanceledException) { passed++; }
+// Framework classification from root and child HWND class names.
+Check(WindowResolver.ClassifyFramework("HwndWrapper[WpfApp;;1]", Array.Empty<string>()) == "wpf");
+Check(WindowResolver.ClassifyFramework("WindowsForms10.Window.8.app.0", Array.Empty<string>()) == "winforms");
+Check(WindowResolver.ClassifyFramework("WinUIDesktopWin32WindowClass", Array.Empty<string>()) == "winui");
+Check(WindowResolver.ClassifyFramework("HostWindow", new[]{"Microsoft.UI.Content.DesktopChildSiteBridge"}) == "winui");
+Check(WindowResolver.ClassifyFramework("Chrome_WidgetWin_1", new[]{"Chrome_RenderWidgetHostHWND"}) == "cef-chromium");
+Check(WindowResolver.ClassifyFramework("CefBrowserWindow", Array.Empty<string>()) == "cef-chromium");
+Check(WindowResolver.ClassifyFramework("Chrome_WidgetWin_1", new[]{"WebView2_WidgetWin_0", "Chrome_RenderWidgetHostHWND"}) == "webview2");
+Check(WindowResolver.ClassifyFramework("HwndWrapper[Host]", new[]{"Chrome_WidgetWin_0", "WebView2_WidgetWin_0"}) == "webview2");
+Check(WindowResolver.ClassifyFramework("Notepad", Array.Empty<string>()) == "win32");
+Check(WindowResolver.ClassifyFramework("", Array.Empty<string>()) == null);
 var qualityPassed = 0;
 void QualityCheck(bool condition) { if (!condition) throw new Exception("Capture assertion " + (qualityPassed + 1)); qualityPassed++; }
 using (var image = new Bitmap(64, 64))

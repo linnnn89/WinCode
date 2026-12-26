@@ -160,6 +160,16 @@ export interface UiInspectRequest {
 
 export type UiTruncateReason = 'maxDepth' | 'maxNodes' | 'timeout' | 'budgetLimit' | 'maxWindows' | 'enumerationFailed';
 
+export interface UiTimings {
+  windowResolveMs?: number;
+  scopeAndSearchMs?: number;
+  treeReadMs?: number;
+  captureMs?: number;
+  hostTotalMs?: number;
+  spawnAndIpcMs?: number;
+  adapterWallMs?: number;
+}
+
 export interface UiInspectResult {
   scopeResult?: { resolvedCount: number; failedIndex?: number; status: 'resolved' | 'not-found' | 'ambiguous' | 'incomplete'; visitedNodes: number; reason?: string };
   hostIdentity?: { version: string; informationalVersion?: string; configuration?: string; framework?: string };
@@ -207,6 +217,9 @@ export interface UiInspectResult {
   screenshotPngBase64?: string;
   annotatedPngBase64?: string;
   candidateWindows?: UiCandidateWindow[];
+  frameworkHint?: string;
+  providerDiagnostic?: string;
+  timings?: UiTimings;
   errorCode?: string;
   errorMessage?: string;
 }

@@ -17,8 +17,69 @@ using static WinCode.UIA.Host.NativeWindows;
 namespace WinCode.UIA.Host;
 
 /// <summary>只读定位及列出候选窗口；不改变焦点或启动目标程序。</summary>
-internal static class WindowResolver
+public static class WindowResolver
 {
+    internal readonly record struct WindowFrameworkInfo(string? FrameworkHint, IntPtr RenderWidgetHostHwnd);
+
+    internal static WindowFrameworkInfo DetectWindowFramework(IntPtr hwnd)
+    {
+        var classBuf = new StringBuilder(257);
+        GetClassName(hwnd, classBuf, classBuf.Capacity);
+        var rootClass = classBuf.ToString();
+        var childClasses = new List<string>();
+        IntPtr renderWidgetHost = string.Equals(rootClass, "Chrome_RenderWidgetHostHWND", StringComparison.OrdinalIgnoreCase)
+            ? hwnd : IntPtr.Zero;
+        // Bounded child-window scan: never block on pathological HWND hierarchies.
+        EnumChildWindows(hwnd, (child, _) =>
+        {
+            if (childClasses.Count >= 256) return false;
+            classBuf.Clear();
+            if (GetClassName(child, classBuf, classBuf.Capacity) > 0)
+            {
+                var name = classBuf.ToString();
+                childClasses.Add(name);
+                if (renderWidgetHost == IntPtr.Zero &&
+                    string.Equals(name, "Chrome_RenderWidgetHostHWND", StringComparison.OrdinalIgnoreCase))
+                    renderWidgetHost = child;
+            }
+            return true;
+        }, IntPtr.Zero);
+        return new WindowFrameworkInfo(ClassifyFramework(rootClass, childClasses), renderWidgetHost);
+    }
+
+    public static string? ClassifyFramework(string? rootClassName, IEnumerable<string> childClassNames)
+    {
+        var root = rootClassName ?? string.Empty;
+        bool hasWebView2 = root.Contains("WebView2", StringComparison.OrdinalIgnoreCase);
+        bool hasChromeWidget = root.StartsWith("Chrome_WidgetWin_", StringComparison.OrdinalIgnoreCase);
+        bool hasCefBrowser = root.StartsWith("CefBrowserWindow", StringComparison.OrdinalIgnoreCase);
+        bool hasRenderWidgetHost = string.Equals(root, "Chrome_RenderWidgetHostHWND", StringComparison.OrdinalIgnoreCase);
+        bool hasWinUi = string.Equals(root, "WinUIDesktopWin32WindowClass", StringComparison.OrdinalIgnoreCase) ||
+            root.StartsWith("Microsoft.UI.Content.", StringComparison.OrdinalIgnoreCase);
+
+        foreach (var child in childClassNames)
+        {
+            if (string.IsNullOrEmpty(child)) continue;
+            if (!hasWebView2 && child.Contains("WebView2", StringComparison.OrdinalIgnoreCase)) hasWebView2 = true;
+            if (!hasChromeWidget && child.StartsWith("Chrome_WidgetWin_", StringComparison.OrdinalIgnoreCase)) hasChromeWidget = true;
+            if (!hasCefBrowser && child.StartsWith("CefBrowserWindow", StringComparison.OrdinalIgnoreCase)) hasCefBrowser = true;
+            if (!hasRenderWidgetHost && string.Equals(child, "Chrome_RenderWidgetHostHWND", StringComparison.OrdinalIgnoreCase)) hasRenderWidgetHost = true;
+            if (!hasWinUi && (string.Equals(child, "WinUIDesktopWin32WindowClass", StringComparison.OrdinalIgnoreCase) ||
+                child.StartsWith("Microsoft.UI.Content.", StringComparison.OrdinalIgnoreCase))) hasWinUi = true;
+        }
+
+        if (hasWebView2 && (hasChromeWidget || hasRenderWidgetHost || root.Contains("WebView2", StringComparison.OrdinalIgnoreCase)))
+            return "webview2";
+        if (hasCefBrowser || hasChromeWidget || hasRenderWidgetHost)
+            return "cef-chromium";
+        if (root.StartsWith("HwndWrapper", StringComparison.OrdinalIgnoreCase))
+            return "wpf";
+        if (root.StartsWith("WindowsForms", StringComparison.OrdinalIgnoreCase))
+            return "winforms";
+        if (hasWinUi)
+            return "winui";
+        return string.IsNullOrWhiteSpace(root) ? null : "win32";
+    }
     internal static InspectResponse ListWindows(InspectRequest request)
     {
         int limit = request.MaxWindows ?? 30;

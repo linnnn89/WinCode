@@ -40,6 +40,7 @@ export class FlaUiAdapter implements IAdapter {
   private cleanupActive: (() => Promise<boolean>) | null = null;
   private shuttingDown = false;
   private healthCache: { at: number; value: AdapterHealth } | null = null;
+  private readonly inspectionVersionCache = new Map<string, number>();
   lastError: AdapterLastError | null = null;
 
   constructor(config: WinCodeConfig, resources?: ResourceManager, private readonly mutex = new Mutex()) {
@@ -91,6 +92,29 @@ export class FlaUiAdapter implements IAdapter {
     }
 
     return null;
+  }
+
+  /** Key capability cache by executable path, args, mtime and size so replaced or older hosts are re-probed. */
+  private getHostBinaryKey(): string | null {
+    let host: { command: string; args: string[] } | null;
+    try { host = this.resolveHostCommand(); } catch { return null; }
+    if (!host) return null;
+    try {
+      const stat = fs.statSync(host.command);
+      if (!stat.isFile()) return null;
+      return JSON.stringify({ command: host.command, args: host.args, mtimeMs: stat.mtimeMs, size: stat.size });
+    } catch {
+      return null;
+    }
+  }
+
+  private recordInspectionVersion(result: UiInspectResult, binaryKey: string | null): void {
+    if (!binaryKey || result.success !== true || !Number.isSafeInteger(result.inspectionVersion)) return;
+    if (this.inspectionVersionCache.size >= 16 && !this.inspectionVersionCache.has(binaryKey)) {
+      const oldest = this.inspectionVersionCache.keys().next().value;
+      if (oldest !== undefined) this.inspectionVersionCache.delete(oldest);
+    }
+    this.inspectionVersionCache.set(binaryKey, result.inspectionVersion);
   }
 
   async checkHealth(timeoutMs?: number, operation?: OperationContext): Promise<AdapterHealth> {
@@ -198,6 +222,7 @@ export class FlaUiAdapter implements IAdapter {
         // 并发首次诊断排队后复查；显式 timeout 仍表示调用方要求新探测。
         if (timeoutMs === undefined && this.healthCache && Date.now() - this.healthCache.at < 5_000)
           return this.healthCache.value;
+        const binaryKey = this.getHostBinaryKey();
         const res = await this.executeHost(
           {
             schemaVersion: '1.0',
@@ -208,6 +233,7 @@ export class FlaUiAdapter implements IAdapter {
           probeTimeout,
           probeSignal
         );
+        this.recordInspectionVersion(res, binaryKey);
 
         if (res.success && res.status === 'healthy') {
           const val: AdapterHealth = {
@@ -402,28 +428,34 @@ export class FlaUiAdapter implements IAdapter {
         }
 
         // Older helpers can ignore new restrictions. Check before sending the target or input text.
+        const binaryKey = this.getHostBinaryKey();
         const requiredVersion = action === 'wpfShortcut' ? UI_INSPECTION_VERSIONS.WPF_SHORTCUT :
           this.config.backgroundUi || backgroundOnly || action === 'type' ? UI_INSPECTION_VERSIONS.PROTECTED_UI :
           normRequest.scopePath && isUiAction(action) ? UI_INSPECTION_VERSIONS.PARENT_SCOPE : 0;
         if (requiredVersion) {
-          const capability = await this.executeHost({ action: 'health', requestId: `${requestId}-capability`, pid: 0,
-            backgroundOnly: backgroundOnly || undefined },
-            Math.max(1, deadline - Date.now()), executionSignal);
-          if (capability.success !== true) {
-            const timedOut = deadlineController.signal.aborted && !signal?.aborted && capability.errorCode === UiErrorCodes.CANCELLED;
-            return { schemaVersion: '1.0', protocolVersion: '1.0', requestId, success: false,
-              errorCode: timedOut ? UiErrorCodes.TIMEOUT : capability.errorCode ?? UiErrorCodes.HOST_ERROR,
-              errorMessage: timedOut ? 'UI inspection deadline exceeded during capability check.' : 'UI helper capability check failed.' };
+          const cachedVersion = binaryKey ? this.inspectionVersionCache.get(binaryKey) : undefined;
+          if (cachedVersion === undefined || cachedVersion < requiredVersion) {
+            const capability = await this.executeHost({ action: 'health', requestId: `${requestId}-capability`, pid: 0,
+              backgroundOnly: backgroundOnly || undefined },
+              Math.max(1, deadline - Date.now()), executionSignal);
+            this.recordInspectionVersion(capability, binaryKey);
+            if (capability.success !== true) {
+              const timedOut = deadlineController.signal.aborted && !signal?.aborted && capability.errorCode === UiErrorCodes.CANCELLED;
+              return { schemaVersion: '1.0', protocolVersion: '1.0', requestId, success: false,
+                errorCode: timedOut ? UiErrorCodes.TIMEOUT : capability.errorCode ?? UiErrorCodes.HOST_ERROR,
+                errorMessage: timedOut ? 'UI inspection deadline exceeded during capability check.' : 'UI helper capability check failed.' };
+            }
+            if (!Number.isSafeInteger(capability.inspectionVersion) || (capability.inspectionVersion ?? 0) < requiredVersion)
+              return { schemaVersion:'1.0', protocolVersion:'1.0', requestId, success:false,
+                errorCode:UiErrorCodes.VERSION_MISMATCH, errorMessage:`This UI request requires inspectionVersion ${requiredVersion}; no operation was sent.` };
+            if (executionSignal.aborted || Date.now() >= deadline)
+              return { schemaVersion:'1.0', protocolVersion:'1.0', requestId, success:false,
+                errorCode: signal?.aborted ? UiErrorCodes.CANCELLED : UiErrorCodes.TIMEOUT,
+                errorMessage:'UI operation interrupted during capability check.' };
           }
-          if (!Number.isSafeInteger(capability.inspectionVersion) || (capability.inspectionVersion ?? 0) < requiredVersion)
-            return { schemaVersion:'1.0', protocolVersion:'1.0', requestId, success:false,
-              errorCode:UiErrorCodes.VERSION_MISMATCH, errorMessage:`This UI request requires inspectionVersion ${requiredVersion}; no operation was sent.` };
-          if (executionSignal.aborted || Date.now() >= deadline)
-            return { schemaVersion:'1.0', protocolVersion:'1.0', requestId, success:false,
-              errorCode: signal?.aborted ? UiErrorCodes.CANCELLED : UiErrorCodes.TIMEOUT,
-              errorMessage:'UI operation interrupted during capability check.' };
         }
         const result = await this.executeHost(normRequest, Math.max(1, deadline - Date.now()), executionSignal);
+        this.recordInspectionVersion(result, binaryKey);
         if (deadlineController.signal.aborted && !signal?.aborted && result.errorCode === UiErrorCodes.CANCELLED) {
           return { ...result, errorCode: UiErrorCodes.TIMEOUT, errorMessage: 'UI inspection deadline exceeded.' };
         }
@@ -634,6 +666,7 @@ export class FlaUiAdapter implements IAdapter {
       return killing;
     };
 
+    const startedAt = performance.now();
     const runPromise = new Promise<UiInspectResult>((resolve, reject) => {
       try {
         const cwd = fs.existsSync(this.config.workspaceRoot)
@@ -717,7 +750,21 @@ export class FlaUiAdapter implements IAdapter {
             return;
           }
 
-          resolve(this.parseHostResponse(stdoutData, request));
+          const parsed = this.parseHostResponse(stdoutData, request);
+          const adapterWallMs = Math.max(0, Math.round(performance.now() - startedAt));
+          if (parsed.timings && typeof parsed.timings.hostTotalMs === 'number') {
+            parsed.timings = {
+              ...parsed.timings,
+              spawnAndIpcMs: Math.max(0, adapterWallMs - parsed.timings.hostTotalMs),
+              adapterWallMs,
+            };
+          } else if (parsed.success) {
+            parsed.timings = {
+              ...(parsed.timings ?? {}),
+              adapterWallMs,
+            };
+          }
+          resolve(parsed);
         });
 
         // Write request payload to stdin

@@ -24,7 +24,7 @@ export class WinCodeMcpServer {
 
   constructor(private readonly router: ToolRouter) {
     const dynamic = router.config.workspaceMode === 'dynamic';
-    this.registry = new ToolRegistry(dynamic, router.config.backgroundUi, router.config.isolatedKeyboard, Boolean(router.config.uiShortcutWindow));
+    this.registry = new ToolRegistry(dynamic, router.config.backgroundUi, router.config.isolatedKeyboard, Boolean(router.config.uiShortcutWindow), router.config.capabilities);
     if (dynamic) this.dynamic = new DynamicWorkspaces(router);
     const instructions = [
       dynamic && 'For each project tool call, send the current task directory or the absolute project path named by the user as workspacePath. workspace_open uses path. Concurrent tasks select their own projects.',

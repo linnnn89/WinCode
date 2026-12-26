@@ -4,15 +4,20 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
-import { getDefaultConfig } from '../src/Core/Config.js';
+import { getDefaultConfig, parseCapabilities, type WinCodeCapability } from '../src/Core/Config.js';
 import { ToolRouter } from '../src/Core/ToolRouter.js';
 import { WinCodeMcpServer } from '../src/Gateway/McpServer.js';
+import { ToolRegistry } from '../src/Gateway/ToolRegistry.js';
 import { WINCODE_TOOLS, toolsContractHash } from '../src/Gateway/Protocol.js';
 import type { FindReferencesResult } from '../src/Core/CodeQueries.js';
 
-async function fixture(run: (client: Client, router: ToolRouter, admissions: () => number) => Promise<void>) {
+async function fixture(
+  run: (client: Client, router: ToolRouter, admissions: () => number) => Promise<void>,
+  capabilities?: readonly WinCodeCapability[],
+) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'wincode-tool-contract-'));
   const config = getDefaultConfig(root);
+  if (capabilities) config.capabilities = capabilities;
 
   config.adapters.flaui.enabled = false;
   config.adapters.repomix.useCli = false;
@@ -369,3 +374,50 @@ it('returns impact evidence once for both canonical name and alias', async () =>
     assert.equal(result.content[0].text.split('REPORT_ONCE').length, 2);
   }
 }));
+
+it('parseCapabilities deduplicates valid values and rejects empty or unknown flags', () => {
+  assert.deepEqual(parseCapabilities('code'), ['code']);
+  assert.deepEqual(parseCapabilities(' code , ui , code '), ['code', 'ui']);
+  assert.deepEqual(parseCapabilities('trash,code,ui'), ['trash', 'code', 'ui']);
+  for (const bad of [undefined, '', '   ', 'code,', ',ui', 'unknown', 'code,bogus']) {
+    assert.throws(() => parseCapabilities(bad), /--caps/);
+  }
+});
+
+it('explicit --caps=code hides UI/trash tools and redundant alias while keeping alias resolution and schemaHash accurate', async () => {
+  const fullRegistry = new ToolRegistry(false);
+  const codeRegistry = new ToolRegistry(false, false, false, false, ['code']);
+  assert.notEqual(codeRegistry.schemaHash, fullRegistry.schemaHash);
+  assert.ok(codeRegistry.resolve('wincode_analyze_change_impact'), 'compat alias must still resolve when code is enabled');
+  assert.equal(codeRegistry.resolve('wincode_ui_inspect'), undefined);
+  assert.equal(codeRegistry.resolve('wincode_safe_move_to_trash'), undefined);
+
+  await fixture(async (client, router) => {
+    router.getRuntimeHealth = async () => ({ status: 'ok', text: {}, repomix: {}, flaui: {} }) as any;
+    router.analyzeChangeImpact = async () => ({ target: 'Same', risk: 'UNKNOWN' }) as any;
+    const tools = (await client.listTools()).tools;
+    const names = tools.map(tool => tool.name);
+    assert.ok(names.includes('workspace_open'));
+    assert.ok(names.includes('wincode_hello_world'));
+    assert.ok(names.includes('wincode_diagnose_project'));
+    assert.ok(names.includes('wincode_search_text'));
+    assert.ok(names.includes('analyze_change_impact'));
+    assert.ok(!names.includes('wincode_analyze_change_impact'), 'explicit --caps omits redundant listed alias');
+    assert.ok(!names.some(name => name.startsWith('wincode_ui_')), 'code-only caps must hide UI tools');
+    assert.ok(!names.includes('wincode_safe_move_to_trash'), 'code-only caps must hide trash tool');
+
+    const hello: any = await client.callTool({ name: 'wincode_hello_world', arguments: {} });
+    const helloData = JSON.parse(hello.content[0].text);
+    assert.equal(helloData.toolContract.schemaHash, toolsContractHash(tools));
+    assert.equal(helloData.toolContract.toolCount, tools.length);
+
+    const aliasRes: any = await client.callTool({ name: 'wincode_analyze_change_impact', arguments: { target: 'Same' } });
+    assert.notEqual(aliasRes.isError, true);
+    assert.equal(JSON.parse(aliasRes.content[0].text).target, 'Same');
+
+    await assert.rejects(client.callTool({ name: 'wincode_ui_inspect', arguments: { pid: 1 } }),
+      (error: any) => error.code === -32602 && /Unknown tool: wincode_ui_inspect/.test(error.message));
+    await assert.rejects(client.callTool({ name: 'wincode_safe_move_to_trash', arguments: { filePath: 'a.ts' } }),
+      (error: any) => error.code === -32602 && /Unknown tool: wincode_safe_move_to_trash/.test(error.message));
+  }, ['code']);
+});

@@ -1,10 +1,15 @@
 import { jsonResult } from './ToolDefinition.js';
-import { UI_INSPECT_DEFAULTS, type UiScopeSelector } from '../Core/UiContracts.js';
+import { UI_INSPECT_DEFAULTS, type UiResponseFormat, type UiScopeSelector } from '../Core/UiContracts.js';
 import type { UiReviewResult } from '../CompositeTools/UiReview.js';
-import { compactUi } from './UiCompact.js';
+import { compactUi, outlineUi } from './UiCompact.js';
 
 /** Preserve snapshot, source-evidence and image budgets at the MCP serialization boundary. */
-export function uiResponse(result: UiReviewResult, responseFormat: 'full' | 'compact' = 'full', scopePath?: UiScopeSelector[]) {
+export function uiResponse(
+  result: UiReviewResult,
+  responseFormat: UiResponseFormat = 'full',
+  scopePath?: UiScopeSelector[],
+  collapseLayoutWrappers?: boolean,
+) {
   // Extract image data for MCP image block; omit base64 payload from text JSON
   const imageBase64 = result.annotatedPngBase64 || result.screenshotPngBase64;
   const {
@@ -15,8 +20,13 @@ export function uiResponse(result: UiReviewResult, responseFormat: 'full' | 'com
 
   const cleanResult = structuredClone(body);
 
+  const formatted = responseFormat === 'compact'
+    ? compactUi(cleanResult, scopePath)
+    : responseFormat === 'outline'
+      ? outlineUi(cleanResult, scopePath, collapseLayoutWrappers)
+      : cleanResult;
   const textPayload = {
-    ...(responseFormat === 'compact' ? compactUi(cleanResult, scopePath) : cleanResult),
+    ...formatted,
     hasScreenshot: Boolean(imageBase64),
   };
   let text = JSON.stringify(textPayload);

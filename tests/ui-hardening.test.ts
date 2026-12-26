@@ -5,8 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { FlaUiAdapter } from '../src/Adapters/FlaUiAdapter.js';
 import { getDefaultConfig } from '../src/Core/Config.js';
+import type { UiInspectResult, UiNode } from '../src/Core/UiContracts.js';
 import { ToolRouter } from '../src/Core/ToolRouter.js';
 import { WinCodeMcpServer } from '../src/Gateway/McpServer.js';
+import { uiResponse } from '../src/Gateway/UiResponse.js';
 import { Client } from '@modelcontextprotocol/client';
 import { InMemoryTransport } from '@modelcontextprotocol/client';
 
@@ -223,4 +225,98 @@ it('passes through frameworkHint and providerDiagnostic from UIA host responses'
     assert.equal(result.frameworkHint, 'cef-chromium');
     assert.equal(result.providerDiagnostic, 'chromium-axtree-empty-or-disabled');
   } finally { await adapter.dispose(); }
+});
+
+it('responseFormat outline preserves IDs/states/propertyIssues/metadata, collapses only transparent wrappers, and shrinks payload vs compact', async t => {
+  const rect = { x: 10, y: 20, width: 120, height: 32 };
+  const deepLeaf = (id: number, parentId: number, name: string, aid: string, extra: Partial<UiNode> = {}): UiNode => ({
+    id, parentId, controlType: 'Button', name, automationId: aid, className: 'System.Windows.Controls.Button',
+    bounds: rect, relativeBounds: rect, isEnabled: true, isOffscreen: false, children: [], ...extra,
+  });
+  // Transparent chain (ids 10, 11, 12) wrapping leaf #13 -> 3 collapsed wrappers.
+  const wrappedChain: UiNode = {
+    id: 10, parentId: 1, controlType: 'Pane', className: 'Border', bounds: rect, relativeBounds: rect,
+    isEnabled: true, isOffscreen: false, states: { toggle: 'unsupported', selection: 'unsupported', expandCollapse: 'unsupported' },
+    children: [{
+      id: 11, parentId: 10, controlType: 'Custom', className: 'ContentPresenter', bounds: rect, relativeBounds: rect,
+      children: [{
+        id: 12, parentId: 11, controlType: 'Group', className: 'StackPanel', bounds: rect, relativeBounds: rect,
+        children: [deepLeaf(13, 12, 'Save', 'btnSave', { isEnabled: false })],
+      }],
+    }],
+  };
+  // Non-transparent single-child wrappers that MUST NOT be collapsed:
+  const statefulWrapper: UiNode = {
+    id: 20, parentId: 1, controlType: 'Group', states: { toggle: 'unsupported', selection: 'unsupported', expandCollapse: 'Expanded' },
+    children: [deepLeaf(21, 20, 'Dark Mode', 'chkDark', { controlType: 'CheckBox', states: { toggle: 'On', selection: 'unsupported', expandCollapse: 'unsupported' } })],
+  };
+  const issueWrapper: UiNode = {
+    id: 30, parentId: 1, controlType: 'Group', propertyIssues: ['NameUnavailable'],
+    children: [deepLeaf(31, 30, 'Hidden Action', 'btnHidden', { isOffscreen: true })],
+  };
+  const disabledWrapper: UiNode = {
+    id: 40, parentId: 1, controlType: 'Pane', isEnabled: false,
+    children: [deepLeaf(41, 40, 'Inside Disabled', 'btnInside')],
+  };
+  const snapshot: UiInspectResult = {
+    schemaVersion: '1.0', protocolVersion: '1.0', requestId: 'outline-1', success: true,
+    pid: 42, hwnd: '0x2A', treeComplete: false, truncated: true, truncateReason: 'maxDepth',
+    frameworkHint: 'wpf', providerDiagnostic: 'none', annotatedPngBase64: 'AA==',
+    timings: { windowResolveMs: 2, treeReadMs: 8, hostTotalMs: 12 },
+    queryResult: { status: 'unique', searchComplete: true, visitedNodes: 10, matches: [deepLeaf(13, 12, 'Save', 'btnSave', { isEnabled: false })] },
+    tree: {
+      id: 1, parentId: null, controlType: 'Window', name: 'Settings', automationId: 'MainWindow',
+      className: 'Window', bounds: rect, relativeBounds: rect,
+      children: [wrappedChain, statefulWrapper, issueWrapper, disabledWrapper],
+    },
+  };
+
+  const compactRes = uiResponse(snapshot, 'compact');
+  const outlineRes = uiResponse(snapshot, 'outline');
+  const outlineUncollapsedRes = uiResponse(snapshot, 'outline', undefined, false);
+
+  const compactText = (compactRes.content[0] as { text: string }).text;
+  const outlineText = (outlineRes.content[0] as { text: string }).text;
+  const uncollapsedText = (outlineUncollapsedRes.content[0] as { text: string }).text;
+  const outline = JSON.parse(outlineText);
+  const uncollapsed = JSON.parse(uncollapsedText);
+
+  assert.equal(outline.responseFormat, 'outline');
+  assert.equal(outline.tree, undefined);
+  assert.equal(typeof outline.treeOutline, 'string');
+  assert.deepEqual(outlineRes.content[1], compactRes.content[1], 'screenshot block stays intact');
+  assert.equal(outline.summary.observedNodes, 11);
+  assert.equal(outline.summary.collapsedLayoutWrappers, 3);
+  assert.equal(outline.summary.treeComplete, false);
+  assert.equal(outline.summary.truncateReason, 'maxDepth');
+  assert.equal(outline.frameworkHint, 'wpf');
+  assert.equal(outline.providerDiagnostic, 'none');
+  assert.deepEqual(outline.timings, snapshot.timings);
+  assert.equal(outline.queryResult.matches[0].id, 13);
+  assert.ok(Array.isArray(outline.expansionRequests) && outline.expansionRequests.length > 0);
+  assert.ok(typeof outline.expansionNotice === 'string');
+
+  // Transparent wrappers #10, #11, #12 collapsed onto #13 with count; non-transparent wrappers kept.
+  assert.ok(!outline.treeOutline.includes('#10'));
+  assert.ok(!outline.treeOutline.includes('#11'));
+  assert.ok(!outline.treeOutline.includes('#12'));
+  assert.match(outline.treeOutline, /^Window #1 "Settings" aid=MainWindow/m);
+  assert.match(outline.treeOutline, /^  Button #13 "Save" aid=btnSave \[disabled\] \(\+3 wrappers\)/m);
+  assert.match(outline.treeOutline, /^  Group #20 \[expandCollapse=Expanded\]/m);
+  assert.match(outline.treeOutline, /^    CheckBox #21 "Dark Mode" aid=chkDark \[toggle=On\]/m);
+  assert.match(outline.treeOutline, /^  Group #30 \[issues=\[NameUnavailable\]\]/m);
+  assert.match(outline.treeOutline, /^    Button #31 "Hidden Action" aid=btnHidden \[offscreen\]/m);
+  assert.match(outline.treeOutline, /^  Pane #40 \[disabled\]/m);
+  assert.ok(!outline.treeOutline.includes('unsupported'), 'unsupported states must not bloat outline');
+
+  // collapseLayoutWrappers: false keeps transparent wrappers and reports 0 collapsed.
+  assert.equal(uncollapsed.summary.collapsedLayoutWrappers, 0);
+  assert.ok(uncollapsed.treeOutline.includes('#10'));
+  assert.ok(uncollapsed.treeOutline.includes('#11'));
+  assert.ok(uncollapsed.treeOutline.includes('#12'));
+  assert.ok(uncollapsed.treeOutline.split('\n').length > outline.treeOutline.split('\n').length);
+
+  // Outline payload is significantly smaller than compact JSON tree.
+  assert.ok(outlineText.length < compactText.length, `outline=${outlineText.length}, compact=${compactText.length}`);
+  t.diagnostic(`UI payload size: outline=${outlineText.length} chars, uncollapsed=${uncollapsedText.length} chars, compact=${compactText.length} chars`);
 });

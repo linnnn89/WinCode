@@ -4,12 +4,17 @@ import { WORKSPACE_TOOLS } from './WorkspaceTools.js';
 import { CODE_TOOLS } from './CodeTools.js';
 import { UI_TOOLS } from './UiTools.js';
 import { toolsContractHash } from './ContractHash.js';
+import type { WinCodeCapability } from '../Core/Config.js';
 import type { ToolDefinition, ToolValidationContext } from './ToolDefinition.js';
 
-const definitions: ToolDefinition[] = [...WORKSPACE_TOOLS, ...CODE_TOOLS, ...UI_TOOLS];
+const definitions: ToolDefinition[] = [
+  ...WORKSPACE_TOOLS,
+  ...CODE_TOOLS.map(definition => ({ ...definition, capability: definition.capability ?? 'code' as const })),
+  ...UI_TOOLS.map(definition => ({ ...definition, capability: definition.capability ?? 'ui' as const })),
+];
 
-function publishedTools(source: ToolDefinition[]): Tool[] {
-  return source.flatMap(definition => [definition.tool, ...(definition.aliases || []).filter(alias => alias.listed)
+function publishedTools(source: ToolDefinition[], includeListedAliases = true): Tool[] {
+  return source.flatMap(definition => [definition.tool, ...(includeListedAliases ? (definition.aliases || []).filter(alias => alias.listed) : [])
     .map(alias => ({ ...definition.tool, name: alias.name, description: alias.description ?? definition.tool.description }))]);
 }
 
@@ -27,8 +32,17 @@ function declaredArguments(value: unknown, schema: InputSchema): unknown {
   return value;
 }
 
-function connectionDefinitions(dynamic: boolean, backgroundUi: boolean, isolatedKeyboard: boolean, shortcutWindowBound = false) {
-  const enabled = definitions.filter(definition => definition.tool.name !== 'wincode_ui_shortcut' || (backgroundUi && shortcutWindowBound));
+function connectionDefinitions(
+  dynamic: boolean,
+  backgroundUi: boolean,
+  isolatedKeyboard: boolean,
+  shortcutWindowBound = false,
+  capabilities?: readonly WinCodeCapability[],
+) {
+  const enabledCaps = capabilities ? new Set(capabilities) : undefined;
+  const enabled = definitions.filter(definition =>
+    (definition.tool.name !== 'wincode_ui_shortcut' || (backgroundUi && shortcutWindowBound)) &&
+    (!enabledCaps || !definition.capability || enabledCaps.has(definition.capability)));
   const snapshot = enabled.map(definition => ({ ...definition, tool: structuredClone(definition.tool),
     aliases: structuredClone(definition.aliases) }));
   if (dynamic) for (const { tool, workspaceControl, desktopOnly, requestLane } of snapshot) {
@@ -70,11 +84,17 @@ export class ToolRegistry {
   private readonly published: Tool[];
   readonly schemaHash: string;
 
-  constructor(dynamic = false, backgroundUi = false, isolatedKeyboard = false, shortcutWindowBound = false) {
+  constructor(
+    dynamic = false,
+    backgroundUi = false,
+    isolatedKeyboard = false,
+    shortcutWindowBound = false,
+    capabilities?: readonly WinCodeCapability[],
+  ) {
     const validator = new AjvJsonSchemaValidator(new Ajv({ strict: false, allErrors: false,
       coerceTypes: false, useDefaults: false, removeAdditional: false }));
-    const snapshot = connectionDefinitions(dynamic, backgroundUi, isolatedKeyboard, shortcutWindowBound);
-    this.published = structuredClone(publishedTools(snapshot).filter(tool => !backgroundUi ||
+    const snapshot = connectionDefinitions(dynamic, backgroundUi, isolatedKeyboard, shortcutWindowBound, capabilities);
+    this.published = structuredClone(publishedTools(snapshot, !capabilities).filter(tool => !backgroundUi ||
       (tool.name !== 'wincode_ui_click' && tool.name !== 'wincode_ui_set_expanded')));
     this.schemaHash = toolsContractHash(this.published);
     for (const definition of snapshot) {

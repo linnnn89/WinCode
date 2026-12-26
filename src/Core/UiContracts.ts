@@ -37,6 +37,7 @@ export interface UiCandidateWindow {
 }
 
 export type UiCaptureMode = 'none' | 'original' | 'annotated';
+export type UiResponseFormat = 'full' | 'compact' | 'outline';
 
 export interface UiQuery {
   automationId?: string; name?: string; controlType?: string;

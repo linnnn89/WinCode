@@ -55,3 +55,65 @@ export function compactUi(result: Omit<UiReviewResult, 'annotatedPngBase64' | 's
     expansionNotice: 'Expansion queries observe live UI again; IDs may change and selectors may be ambiguous. Counts are observations, not defect or binding-causality judgments.',
   };
 }
+
+function isTransparentLayoutWrapper(node: UiNode): boolean {
+  if (node.children.length !== 1) return false;
+  if (node.name?.trim() || node.automationId?.trim()) return false;
+  if (node.isEnabled === false || node.isOffscreen === true) return false;
+  if (node.propertyIssues?.length) return false;
+  if (node.states && Object.values(node.states).some(value => value && value !== 'unsupported')) return false;
+  return true;
+}
+
+function formatOutlineToken(value: string): string {
+  return /^[\w.-]+$/.test(value) ? value : JSON.stringify(value);
+}
+
+/** Compact indented text outline preserving IDs, names, automationIds, states, propertyIssues and wrapper counts. */
+export function outlineUi(
+  result: Omit<UiReviewResult, 'annotatedPngBase64' | 'screenshotPngBase64'>,
+  scopePath?: UiScopeSelector[],
+  collapseLayoutWrappers = true,
+) {
+  const { tree: _tree, summary, ...rest } = compactUi(result, scopePath);
+  let collapsedLayoutWrappers = 0;
+  let treeOutline: string | undefined;
+  if (result.tree) {
+    const lines: string[] = [];
+    const emit = (node: UiNode, depth: number) => {
+      let current = node;
+      let collapsed = 0;
+      if (collapseLayoutWrappers) {
+        while (isTransparentLayoutWrapper(current)) {
+          collapsed++;
+          collapsedLayoutWrappers++;
+          current = current.children[0];
+        }
+      }
+      const parts: string[] = [current.controlType || 'Unknown', `#${current.id}`];
+      if (current.name?.trim()) parts.push(JSON.stringify(current.name));
+      if (current.automationId?.trim()) parts.push(`aid=${formatOutlineToken(current.automationId)}`);
+      const flags: string[] = [];
+      if (current.isEnabled === false) flags.push('disabled');
+      if (current.isOffscreen === true) flags.push('offscreen');
+      if (current.states) {
+        for (const [key, value] of Object.entries(current.states)) {
+          if (value && value !== 'unsupported') flags.push(`${key}=${value}`);
+        }
+      }
+      if (current.propertyIssues?.length) flags.push(`issues=[${current.propertyIssues.join(',')}]`);
+      if (flags.length) parts.push(`[${flags.join(', ')}]`);
+      if (collapsed > 0) parts.push(`(+${collapsed} ${collapsed === 1 ? 'wrapper' : 'wrappers'})`);
+      lines.push(`${'  '.repeat(depth)}${parts.join(' ')}`);
+      for (const child of current.children) emit(child, depth + 1);
+    };
+    emit(result.tree, 0);
+    treeOutline = lines.join('\n');
+  }
+  return {
+    ...rest,
+    summary: { ...summary, collapsedLayoutWrappers },
+    ...(treeOutline !== undefined ? { treeOutline } : {}),
+    responseFormat: 'outline',
+  };
+}

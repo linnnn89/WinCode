@@ -1,6 +1,6 @@
 import type { CallToolResult, Tool } from '@modelcontextprotocol/server';
 import type { ToolRouter } from '../Core/ToolRouter.js';
-import type { WinCodeConfig } from '../Core/Config.js';
+import type { WinCodeCapability, WinCodeConfig } from '../Core/Config.js';
 
 export interface ToolValidationContext {
   paths: Pick<WinCodeConfig, 'workspaceRoot' | 'trashDir'>;
@@ -19,6 +19,7 @@ export interface ToolExecutionContext {
 export interface ToolDefinition {
   tool: Tool;
   aliases?: Array<{ name: string; listed: boolean; description?: string }>;
+  capability?: WinCodeCapability;
   workspaceControl?: boolean;
   desktopOnly?: boolean;
   allowDuringWorkspaceRecovery?: boolean;

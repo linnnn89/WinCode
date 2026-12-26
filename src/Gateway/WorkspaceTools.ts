@@ -141,6 +141,7 @@ export const WORKSPACE_TOOLS = [
       required: ['filePath'],
     },
   }, {
+    capability: 'trash',
     preserveOutcomeOnInterruption: true,
     invalidArguments: message => jsonResult(invalidTrashResult(message), true, true),
     validate: (args, { paths }) => validateTrashPath(args.filePath, paths.workspaceRoot, paths.trashDir),

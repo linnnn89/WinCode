@@ -2,6 +2,25 @@ import path from 'node:path';
 
 export const WINCODE_VERSION = '0.17.1';
 
+export const WINCODE_CAPABILITIES = ['code', 'ui', 'trash'] as const;
+export type WinCodeCapability = (typeof WINCODE_CAPABILITIES)[number];
+
+/** Parses `--caps <csv>` into a deduplicated capability list; rejects empty or unknown values. */
+export function parseCapabilities(raw: string | undefined): WinCodeCapability[] {
+  if (raw === undefined || !raw.trim()) {
+    throw new Error(`--caps requires a non-empty comma-separated list of: ${WINCODE_CAPABILITIES.join(', ')}.`);
+  }
+  const seen = new Set<WinCodeCapability>();
+  for (const part of raw.split(',')) {
+    const cap = part.trim();
+    if (!cap || !(WINCODE_CAPABILITIES as readonly string[]).includes(cap)) {
+      throw new Error(`Invalid --caps value "${cap}". Allowed values: ${WINCODE_CAPABILITIES.join(', ')}.`);
+    }
+    seen.add(cap as WinCodeCapability);
+  }
+  return [...seen];
+}
+
 /**
  * Bounded waits for every external process/RPC. None of these may be Infinity.
  * MCP spec: implementations SHOULD establish timeouts for all sent requests.
@@ -62,6 +81,8 @@ export interface WinCodeConfig {
   /** Exact physical project roots validated by the launcher for native Git. */
   trustedGitRoots?: readonly string[];
   workspaceRootSource?: 'argument' | 'cwd' | 'configuration' | 'request';
+  /** When explicitly set via `--caps`, restricts exposed tool groups and suppresses redundant listed aliases. */
+  capabilities?: readonly WinCodeCapability[];
   cacheDir: string;
   trashDir: string;
   maxTokensPerContext: number;

@@ -235,6 +235,9 @@ internal sealed class WorkspaceSession : IDisposable
                     return null;
                 changedDocuments.Add(file);
             }
+            // 无任何已加载 .cs 内容变化时的显式重载应走全量 MSBuild（例如外部未跟踪 targets 输入变化或强制重载）。
+            if (changedDocuments.Count == 0)
+                return null;
 
             var candidate = solution;
             foreach (var document in candidate.Projects.SelectMany(p => p.Documents).ToArray())

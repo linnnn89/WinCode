@@ -109,7 +109,7 @@ export class FlaUiAdapter implements IAdapter {
   }
 
   private recordInspectionVersion(result: UiInspectResult, binaryKey: string | null): void {
-    if (!binaryKey || result.success !== true || !Number.isSafeInteger(result.inspectionVersion)) return;
+    if (!binaryKey || result.success !== true || typeof result.inspectionVersion !== 'number' || !Number.isSafeInteger(result.inspectionVersion)) return;
     if (this.inspectionVersionCache.size >= 16 && !this.inspectionVersionCache.has(binaryKey)) {
       const oldest = this.inspectionVersionCache.keys().next().value;
       if (oldest !== undefined) this.inspectionVersionCache.delete(oldest);
@@ -433,7 +433,9 @@ export class FlaUiAdapter implements IAdapter {
           this.config.backgroundUi || backgroundOnly || action === 'type' ? UI_INSPECTION_VERSIONS.PROTECTED_UI :
           normRequest.scopePath && isUiAction(action) ? UI_INSPECTION_VERSIONS.PARENT_SCOPE : 0;
         if (requiredVersion) {
-          const cachedVersion = binaryKey ? this.inspectionVersionCache.get(binaryKey) : undefined;
+          // Protected UI and WPF shortcut paths always re-verify live helper capability before sending target/input.
+          const cachedVersion = requiredVersion === UI_INSPECTION_VERSIONS.PARENT_SCOPE && binaryKey
+            ? this.inspectionVersionCache.get(binaryKey) : undefined;
           if (cachedVersion === undefined || cachedVersion < requiredVersion) {
             const capability = await this.executeHost({ action: 'health', requestId: `${requestId}-capability`, pid: 0,
               backgroundOnly: backgroundOnly || undefined },

@@ -29,6 +29,7 @@ internal sealed class WorkspaceSession : IDisposable
     private Exception? cleanupFailure;
     private long generation;
     private long configurationGeneration;
+    private long lastConfigurationGeneration;
     private int excludedAnalyzers;
     private string[] loadDiagnostics = [], compilationErrors = [];
     private object? diagnosticSummary;
@@ -112,10 +113,12 @@ internal sealed class WorkspaceSession : IDisposable
     {
         invalidated = true;
         CheckHealth();
+        var clock = Stopwatch.StartNew();
+        if (await TryIncrementalReloadAsync(id, clock, token) is { } incremental)
+            return incremental;
         ReleaseWorkspace();
         // 删除的旧文档必须使查询失效，但不能阻止新项目模型重新发现当前输入集合。
         extraFiles = extraFiles.Where(File.Exists).ToArray();
-        var clock = Stopwatch.StartNew();
         for (var attempt = 0; attempt < 2; attempt++)
         {
             token.ThrowIfCancellationRequested();
@@ -169,48 +172,127 @@ internal sealed class WorkspaceSession : IDisposable
                     using var content = new MemoryStream(captured.Files[document.FilePath!], false);
                     candidate = candidate.WithDocumentText(document.Id, SourceText.From(content, loadedText.Encoding, throwIfBinaryDetected: true));
                 }
-                var errors = new List<string>();
-                var byCode = new Dictionary<string, int>();
-                var byProject = new Dictionary<string, int>();
-                foreach (var project in candidate.Projects)
-                {
-                    var compilation = await project.GetCompilationAsync(token);
-                    var diagnostics = compilation!.GetDiagnostics(token).Where(d => d.Severity == DiagnosticSeverity.Error).ToArray();
-                    byProject[Path.GetRelativePath(root, project.FilePath!)] = diagnostics.Length;
-                    foreach (var diagnostic in diagnostics) byCode[diagnostic.Id] = byCode.GetValueOrDefault(diagnostic.Id) + 1;
-                    errors.AddRange(diagnostics.Take(20).Select(d => d.ToString()));
-                }
-                var after = await CaptureAsync(token, checkEvents: false);
-                if (captured.Fingerprint != after.Fingerprint)
-                    throw new HostFailure("INPUTS_CHANGED", "Input contents changed during compilation.");
-                if (configurationBefore != Interlocked.Read(ref configurationGeneration))
-                    throw new HostFailure("INPUTS_CHANGED", "Build input events arrived during loading; wait for writes to settle and reload.");
-                var completedDiagnostics = ReadLoadDiagnostics();
-                solution = candidate;
-                // 稳定快照只保留摘要，文档已固定；不长期保留 SDK/包程序集的大块字节数组。
-                inputs = after with { Files = new Dictionary<string, byte[]>() };
-                snapshot = Guid.NewGuid().ToString("N");
-                loadDiagnostics = completedDiagnostics;
-                compilationErrors = errors.ToArray();
-                // Counts precede sample limits; bounded breakdowns retain explicit omitted totals.
-                diagnosticSummary = new {
-                    compilationErrorCount = byCode.Values.Sum(), loadDiagnosticCount = loadDiagnostics.Length,
-                    byCode = byCode.OrderBy(p => p.Key, StringComparer.Ordinal).Take(10).Select(p => new { key = p.Key, count = p.Value }).ToArray(),
-                    codesOmitted = Math.Max(0, byCode.Count - 10),
-                    byProject = byProject.OrderBy(p => p.Key, StringComparer.Ordinal).Take(10).Select(p => new { key = p.Key, count = p.Value }).ToArray(),
-                    projectsOmitted = Math.Max(0, byProject.Count - 10)
-                };
-                invalidated = false;
-                return new { id, type = "ready", success = true, protocolVersion = 2, snapshot,
-                    hostIdentity = HostBuildIdentity.Current, referenceDeclaration = true,
-                    projects = candidate.ProjectIds.Count, configuration, framework, loadMs = clock.ElapsedMilliseconds,
-                    inputPolicy = new { version = 2, additionalInputs = additionalInputs.Select(file => Path.GetRelativePath(root, file)).ToArray() },
-                    loadDiagnostics, compilationErrors, diagnosticSummary, excludedAnalyzers, scope = "loaded-solution-snapshot",
-                    processTreeGuard = OperatingSystem.IsWindows(), diskFreshnessVerified = false, freshness = Freshness(after) };
+                return await FinalizeSnapshotAsync(id, candidate, captured, configurationBefore, clock, "full", token);
             }
             catch { ReleaseWorkspace(); throw; }
         }
         throw new HostFailure("INPUTS_CHANGED", "Reload required.");
+    }
+
+    /// <summary>
+    /// 保守的纯 .cs 增量快照快路径：仅当工作区健康、无配置变更事件、文件集合完全一致且仅已加载的 .cs 文档内容变化时，
+    /// 通过 Solution.WithDocumentText 局部更新并重编译校验；任一前提不满足时返回 null，交由全量 MSBuild 重载。
+    /// </summary>
+    private async Task<object?> TryIncrementalReloadAsync(string? id, Stopwatch clock, CancellationToken token)
+    {
+        if (workspace == null || solution == null || inputs == null || sdkSelection == null)
+            return null;
+        if (Interlocked.Read(ref configurationGeneration) != lastConfigurationGeneration)
+            return null;
+        if (documentFiles.Length == 0 || !extraFiles.All(File.Exists))
+            return null;
+
+        token.ThrowIfCancellationRequested();
+        try
+        {
+            await WaitForQuietInputsAsync(token);
+            var configurationBefore = Interlocked.Read(ref configurationGeneration);
+            if (configurationBefore != lastConfigurationGeneration)
+                return null;
+            if (!extraFiles.All(File.Exists))
+                return null;
+
+            WorkspaceInputs captured;
+            try
+            {
+                captured = await CaptureAsync(token, checkEvents: false, freezeDocuments: true);
+            }
+            catch (FileNotFoundException) when (additionalInputs.All(File.Exists))
+            {
+                return null;
+            }
+            catch (DirectoryNotFoundException) when (additionalInputs.All(File.Exists))
+            {
+                return null;
+            }
+
+            if (configurationBefore != Interlocked.Read(ref configurationGeneration))
+                return null;
+
+            var previousHashes = inputs.FileHashes;
+            if (captured.FileHashes.Count != previousHashes.Count)
+                return null;
+
+            var loadedDocuments = new HashSet<string>(documentFiles, StringComparer.OrdinalIgnoreCase);
+            var changedDocuments = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (file, hash) in captured.FileHashes)
+            {
+                if (!previousHashes.TryGetValue(file, out var previousHash))
+                    return null;
+                if (string.Equals(hash, previousHash, StringComparison.Ordinal))
+                    continue;
+                if (!loadedDocuments.Contains(file) || !Path.GetExtension(file).Equals(".cs", StringComparison.OrdinalIgnoreCase))
+                    return null;
+                changedDocuments.Add(file);
+            }
+
+            var candidate = solution;
+            foreach (var document in candidate.Projects.SelectMany(p => p.Documents).ToArray())
+            {
+                if (document.FilePath == null || !changedDocuments.Contains(document.FilePath))
+                    continue;
+                var loadedText = await document.GetTextAsync(token);
+                using var content = new MemoryStream(captured.Files[document.FilePath], false);
+                candidate = candidate.WithDocumentText(document.Id, SourceText.From(content, loadedText.Encoding, throwIfBinaryDetected: true));
+            }
+
+            return await FinalizeSnapshotAsync(id, candidate, captured, configurationBefore, clock, "incremental", token);
+        }
+        catch { ReleaseWorkspace(); throw; }
+    }
+
+    /// <summary>执行编译诊断、后置输入指纹复核并签发新快照身份，全量与增量路径共用同一新鲜度契约。</summary>
+    private async Task<object> FinalizeSnapshotAsync(string? id, Solution candidate, WorkspaceInputs captured, long configurationBefore, Stopwatch clock, string reloadMode, CancellationToken token)
+    {
+        var errors = new List<string>();
+        var byCode = new Dictionary<string, int>();
+        var byProject = new Dictionary<string, int>();
+        foreach (var project in candidate.Projects)
+        {
+            var compilation = await project.GetCompilationAsync(token);
+            var diagnostics = compilation!.GetDiagnostics(token).Where(d => d.Severity == DiagnosticSeverity.Error).ToArray();
+            byProject[Path.GetRelativePath(root, project.FilePath!)] = diagnostics.Length;
+            foreach (var diagnostic in diagnostics) byCode[diagnostic.Id] = byCode.GetValueOrDefault(diagnostic.Id) + 1;
+            errors.AddRange(diagnostics.Take(20).Select(d => d.ToString()));
+        }
+        var after = await CaptureAsync(token, checkEvents: false);
+        if (captured.Fingerprint != after.Fingerprint)
+            throw new HostFailure("INPUTS_CHANGED", "Input contents changed during compilation.");
+        if (configurationBefore != Interlocked.Read(ref configurationGeneration))
+            throw new HostFailure("INPUTS_CHANGED", "Build input events arrived during loading; wait for writes to settle and reload.");
+        var completedDiagnostics = ReadLoadDiagnostics();
+        solution = candidate;
+        // 稳定快照只保留摘要，文档已固定；不长期保留 SDK/包程序集的大块字节数组。
+        inputs = after with { Files = new Dictionary<string, byte[]>() };
+        lastConfigurationGeneration = configurationBefore;
+        snapshot = Guid.NewGuid().ToString("N");
+        loadDiagnostics = completedDiagnostics;
+        compilationErrors = errors.ToArray();
+        // Counts precede sample limits; bounded breakdowns retain explicit omitted totals.
+        diagnosticSummary = new {
+            compilationErrorCount = byCode.Values.Sum(), loadDiagnosticCount = loadDiagnostics.Length,
+            byCode = byCode.OrderBy(p => p.Key, StringComparer.Ordinal).Take(10).Select(p => new { key = p.Key, count = p.Value }).ToArray(),
+            codesOmitted = Math.Max(0, byCode.Count - 10),
+            byProject = byProject.OrderBy(p => p.Key, StringComparer.Ordinal).Take(10).Select(p => new { key = p.Key, count = p.Value }).ToArray(),
+            projectsOmitted = Math.Max(0, byProject.Count - 10)
+        };
+        invalidated = false;
+        return new { id, type = "ready", success = true, protocolVersion = 2, snapshot,
+            hostIdentity = HostBuildIdentity.Current, referenceDeclaration = true, reloadMode,
+            projects = candidate.ProjectIds.Count, configuration, framework, loadMs = clock.ElapsedMilliseconds,
+            inputPolicy = new { version = 2, additionalInputs = additionalInputs.Select(file => Path.GetRelativePath(root, file)).ToArray() },
+            loadDiagnostics, compilationErrors, diagnosticSummary, excludedAnalyzers, scope = "loaded-solution-snapshot",
+            processTreeGuard = OperatingSystem.IsWindows(), diskFreshnessVerified = false, freshness = Freshness(after) };
     }
 
     /// <summary>按 Roslyn 的诊断类别拒绝项目加载失败；源码编译错误由 compilationErrors 单独保留。</summary>

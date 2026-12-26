@@ -18,6 +18,8 @@ internal sealed record WorkspaceInputs(string Fingerprint, IReadOnlyDictionary<s
     public int FileCount { get; init; }
     /// <summary>独立保留 global.json 内容签名，清除正文缓存后仍能核对 SDK 选择。</summary>
     public string SdkSelection { get; init; } = "";
+    /// <summary>每个跟踪文件的 SHA-256 十六进制摘要，用于增量重载前核对文件集合与非文档依赖未变化。</summary>
+    public IReadOnlyDictionary<string, string> FileHashes { get; init; } = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
     private static readonly HashSet<string> IgnoredDirectories = new(StringComparer.OrdinalIgnoreCase)
         { ".git", "node_modules", ".deps", "bin", "dist", "build", ".cache", ".vs", ".packages", "test-tmp", "trash" };
     private static readonly string[] AncestorNames = ["global.json", "Directory.Build.props", "Directory.Build.targets", "Directory.Packages.props", "NuGet.Config"];
@@ -110,6 +112,7 @@ internal sealed record WorkspaceInputs(string Fingerprint, IReadOnlyDictionary<s
             }
         if (paths.Count > MaxFiles) throw new HostFailure("INPUT_BUDGET_EXCEEDED", "Too many input files.");
         var files = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+        var fileHashes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var retained = new HashSet<string>(contentFiles ?? [], StringComparer.OrdinalIgnoreCase);
         var sdkFiles = new List<string>();
         var buffer = new byte[8192];
@@ -139,11 +142,18 @@ internal sealed record WorkspaceInputs(string Fingerprint, IReadOnlyDictionary<s
             }
             if (contents != null) files.Add(file, contents.ToArray());
             var digest = fileHash.GetHashAndReset();
+            var hex = Convert.ToHexString(digest);
+            fileHashes.Add(file, hex);
             aggregate.AppendData(Encoding.UTF8.GetBytes(file.ToUpperInvariant() + "\0"));
             aggregate.AppendData(digest);
             if (Path.GetFileName(file).Equals("global.json", StringComparison.OrdinalIgnoreCase))
-                sdkFiles.Add(file + ":" + Convert.ToHexString(digest));
+                sdkFiles.Add(file + ":" + hex);
         }
-        return new(Convert.ToHexString(aggregate.GetHashAndReset()), files, bytes) { FileCount = paths.Count, SdkSelection = string.Join(";", sdkFiles) };
+        return new(Convert.ToHexString(aggregate.GetHashAndReset()), files, bytes)
+        {
+            FileCount = paths.Count,
+            SdkSelection = string.Join(";", sdkFiles),
+            FileHashes = fileHashes
+        };
     }
 }

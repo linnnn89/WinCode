@@ -122,6 +122,7 @@ try {
   const ready = await next(150000);
   assert.equal(ready.type, 'ready', JSON.stringify(ready));
   assert.equal(ready.protocolVersion, 2);
+  assert.equal(ready.reloadMode, 'full');
   assert.equal(ready.inputPolicy.version, 2);
   assert.deepEqual(ready.inputPolicy.additionalInputs.map(file => file.replaceAll('\\', '/')), additionalInputs);
   assert.equal(ready.freshness.scope, 'compilation-inputs-and-explicit-files');
@@ -132,7 +133,7 @@ try {
   assert.equal(ready.freshness.status, 'checked');
   let activeSnapshot = ready.snapshot;
   report.ready = ready;
-  report.metrics.push({ coldReadyMs: performance.now() - started });
+  report.metrics.push({ coldReadyMs: performance.now() - started, coldLoadMs: ready.loadMs });
   report.scenarios.push('two real MSBuild projects load without compiler errors');
   let count = 0;
   /** 在指定库项目中按 UTF-16 偏移查引用；extra 用于构造受控失败样例。 */

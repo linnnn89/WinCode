@@ -69,7 +69,7 @@ it('literal candidates preserve lines, attribute evidence and ambiguity without 
     '<Button AutomationProperties.AutomationId="Save"/>',
     '<Button x:Name="NameOnly"/>', '</Grid>',
   ].join('\n'));
-  const tree = node(1, 'Save'); tree.children = [node(2, 'NameOnly'), node(3, 'x'.repeat(256))];
+  const tree = node(1, 'Save'); tree.children = [node(2, 'NameOnly'), node(3, 'x'.repeat(256)), node(4, 'Absent')];
   const result = await mapUiSources(root, ['页面.xaml', './页面.xaml'], tree);
   assert.equal(result.files.length, 1);
   assert.equal(result.runtimeSourceVerified, false);
@@ -80,8 +80,49 @@ it('literal candidates preserve lines, attribute evidence and ambiguity without 
   assert.equal(result.nodes[0].candidates[0].declarations.Command, '{Binding Save}');
   assert.equal(result.nodes[0].candidates[0].fileSha256.length, 64);
   assert.equal(result.nodes[0].candidates[0].automationId, 'Save');
-  assert.equal(result.nodes[1].status, 'not-found');
+  assert.equal(result.nodes[1].status, 'single-candidate');
+  assert.equal(result.nodes[1].reason, 'x-name-fallback-match');
   assert.equal(result.nodes[2].status, 'unsupported');
+  assert.equal(result.nodes[3].status, 'not-found');
+}));
+
+it('x:Name and Name fallback stays subordinate to explicit AutomationId and extracts MVVM attributes', async () => fixture(async root => {
+  await fs.writeFile(path.join(root, 'View.xaml'), [
+    '<Grid>',
+    '<Button x:Name="SaveBtn" Command="{Binding FallbackSave}"/>',
+    '<Button AutomationProperties.AutomationId="SaveBtn" Command="{Binding ExplicitSave}"/>',
+    '<CheckBox x:Name="ActiveBox" IsChecked="{Binding IsActive, Mode=TwoWay}" Checked="OnChecked" Unchecked="OnUnchecked"/>',
+    '<ComboBox Name="RolePicker" ItemsSource="{Binding Roles}" SelectedItem="{Binding SelectedRole}" SelectedIndex="{Binding RoleIndex}" SelectionChanged="OnRoleChanged" Visibility="{x:Bind ViewModel.PickerVisibility, Mode=OneWay}"/>',
+    '<Button x:Name="DupName"/>',
+    '<Button Name="DupName"/>',
+    '</Grid>',
+  ].join('\n'));
+  const tree: UiNode = {
+    id: 1, parentId: null, automationId: 'SaveBtn', children: [
+      node(2, 'ActiveBox'), node(3, 'RolePicker'), node(4, 'DupName'),
+    ],
+  };
+  const result = await mapUiSources(root, ['View.xaml'], tree);
+  assert.equal(result.runtimeSourceVerified, false);
+  assert.equal(result.nodes[0].status, 'single-candidate');
+  assert.equal(result.nodes[0].reason, 'literal-match');
+  assert.equal(result.nodes[0].candidates[0].line, 3);
+  assert.equal(result.nodes[0].candidates[0].declarations.Command, '{Binding ExplicitSave}');
+  assert.equal(result.nodes[1].status, 'single-candidate');
+  assert.equal(result.nodes[1].reason, 'x-name-fallback-match');
+  assert.deepEqual(result.nodes[1].candidates[0].declarations, {
+    IsChecked: '{Binding IsActive, Mode=TwoWay}', Checked: 'OnChecked', Unchecked: 'OnUnchecked',
+  });
+  assert.equal(result.nodes[2].status, 'single-candidate');
+  assert.equal(result.nodes[2].reason, 'x-name-fallback-match');
+  assert.deepEqual(result.nodes[2].candidates[0].declarations, {
+    ItemsSource: '{Binding Roles}', SelectedItem: '{Binding SelectedRole}',
+    SelectedIndex: '{Binding RoleIndex}', SelectionChanged: 'OnRoleChanged',
+    Visibility: '{x:Bind ViewModel.PickerVisibility, Mode=OneWay}',
+  });
+  assert.equal(result.nodes[3].status, 'ambiguous');
+  assert.equal(result.nodes[3].reason, 'multiple-literal-candidates');
+  assert.equal(result.nodes[3].candidateCount, 2);
 }));
 
 it('CDATA and quoted pseudo-attributes do not create candidates; cross-file duplicates survive', async () => fixture(async root => {

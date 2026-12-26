@@ -1,5 +1,6 @@
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -242,6 +243,44 @@ describe('mcp-stdio', () => {
       assert.equal(res.error?.code, -32602);
       assert.equal(res.result, undefined);
       assert.ok(res.error?.message.includes('Unknown tool: non_existent_tool_12345'));
+    });
+  });
+
+  describe('CLI --caps toolset pruning', () => {
+    it('rejects invalid --caps on startup with non-zero exit', () => {
+      const proc = spawnSync(process.execPath, [path.join(repository, 'dist/index.js'), '--workspace', root, '--caps=invalid'], {
+        cwd: root, encoding: 'utf8', timeout: 5000,
+      });
+      assert.notEqual(proc.status, 0);
+      assert.match(proc.stderr, /Invalid --caps/);
+    });
+
+    it('exposes only workspace+code tools under --caps=code while keeping alias callable', async () => {
+      const client = new Client({ name: 'stdio-caps-code', version: '1.0.0' });
+      const transport = new StdioClientTransport({
+        command: process.execPath,
+        args: [path.join(repository, 'dist/index.js'), '--workspace', root, '--caps=code'],
+        cwd: root,
+        stderr: 'pipe',
+      });
+      try {
+        await client.connect(transport, { timeout: 8000 });
+        const names = (await client.listTools({}, { timeout: 8000 })).tools.map(tool => tool.name);
+        assert.ok(names.includes('workspace_open'));
+        assert.ok(names.includes('wincode_find_code_symbol'));
+        assert.ok(names.includes('analyze_change_impact'));
+        assert.ok(!names.includes('wincode_analyze_change_impact'));
+        assert.ok(!names.some(name => name.startsWith('wincode_ui_')));
+        assert.ok(!names.includes('wincode_safe_move_to_trash'));
+        const aliasRes: any = await client.callTool({ name: 'wincode_analyze_change_impact', arguments: { target: 'ToolRouter' } }, { timeout: 8000 });
+        assert.notEqual(aliasRes.isError, true);
+        assert.strictEqual(JSON.parse(aliasRes.content[0].text).target, 'ToolRouter');
+        await assert.rejects(client.callTool({ name: 'wincode_ui_inspect', arguments: { pid: 1 } }, { timeout: 8000 }),
+          (error: any) => error.code === -32602);
+      } finally {
+        await client.close();
+        await transport.close();
+      }
     });
   });
 });

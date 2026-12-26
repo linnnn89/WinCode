@@ -1,7 +1,7 @@
 import { defineTool, jsonResult } from './ToolDefinition.js';
 import { uiResponse } from './UiResponse.js';
 import { UI_INSPECT_DEFAULTS, hasBackgroundTarget, validateUiQuery, validateUiScope, validateWindowQuery, validateUiAction,
-  type UiAction, type UiInspectRequest, type UiListWindowsRequest } from '../Core/UiContracts.js';
+  type UiAction, type UiInspectRequest, type UiListWindowsRequest, type UiResponseFormat } from '../Core/UiContracts.js';
 import { validateCandidateFiles } from '../Core/UiSourceMapper.js';
 import { validateCandidateCodeFiles } from '../Core/UiCodeMapper.js';
 import { validateTextQueries } from '../Core/UiTextSearch.js';
@@ -26,7 +26,7 @@ function validateActionRequest(args: UiActionArgs, action: UiAction): void {
   });
 }
 
-type UiInspectArgs = UiInspectRequest & { responseFormat?: 'full' | 'compact' };
+type UiInspectArgs = UiInspectRequest & { responseFormat?: UiResponseFormat; collapseLayoutWrappers?: boolean };
 type UiReviewArgs = UiInspectArgs & { candidateFiles: string[]; candidateCodeFiles?: string[]; textQueries?: string[] };
 
 /** 动作参数：定位与输入字段与取证参数分开声明，避免把 query/readStates 误当成动作范围。 */
@@ -72,8 +72,10 @@ const inspectDefinition = defineTool<UiInspectArgs>({
     type: 'object', additionalProperties: true,
     properties: {
       scopePath: scopePathProperty,
-      responseFormat: { type: 'string', enum: ['full', 'compact'], default: 'full',
-        description: 'compact keeps snapshot IDs/hierarchy/states and image, omits per-node geometry/className, shares code candidates and adds a summary plus live-UI expansion requests. full preserves the complete response shape.' },
+      responseFormat: { type: 'string', enum: ['full', 'compact', 'outline'], default: 'full',
+        description: 'compact keeps snapshot IDs/hierarchy/states and image, omits per-node geometry/className, shares code candidates and adds a summary plus live-UI expansion requests. outline replaces nested JSON tree with indented treeOutline text and collapses transparent single-child layout wrappers by default. full preserves the complete response shape.' },
+      collapseLayoutWrappers: { type: 'boolean', default: true,
+        description: 'outline only: collapse transparent single-child layout wrappers (no name/automationId/effective states/propertyIssues, enabled and onscreen). Default true.' },
       pid: {
         type: 'integer',
         minimum: 1,
@@ -130,8 +132,8 @@ const inspectDefinition = defineTool<UiInspectArgs>({
   desktopOnly: true, invalidArguments, validate: validateInspect,
   requestBudget: 'ui',
   execute: async (args, { router, signal }) => {
-    const { responseFormat, ...input } = args;
-    return uiResponse(await router.inspectUi({ ...input, hwnd: input.hwnd?.trim() }, signal), responseFormat, input.scopePath);
+    const { responseFormat, collapseLayoutWrappers, ...input } = args;
+    return uiResponse(await router.inspectUi({ ...input, hwnd: input.hwnd?.trim() }, signal), responseFormat, input.scopePath, collapseLayoutWrappers);
   },
 });
 const uiInspectTool = inspectDefinition.tool;
@@ -281,8 +283,8 @@ export const UI_TOOLS = [
     },
     requestBudget: 'ui',
     execute: async (args, { router, signal }) => {
-      const { candidateFiles, candidateCodeFiles, textQueries, responseFormat, ...input } = args;
-      return uiResponse(await router.reviewUi({ ...input, hwnd: input.hwnd?.trim() }, candidateFiles, signal, textQueries, candidateCodeFiles), responseFormat, input.scopePath);
+      const { candidateFiles, candidateCodeFiles, textQueries, responseFormat, collapseLayoutWrappers, ...input } = args;
+      return uiResponse(await router.reviewUi({ ...input, hwnd: input.hwnd?.trim() }, candidateFiles, signal, textQueries, candidateCodeFiles), responseFormat, input.scopePath, collapseLayoutWrappers);
     },
   }),
 ];

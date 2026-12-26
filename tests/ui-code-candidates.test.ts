@@ -278,3 +278,91 @@ it('cancellation observed while closing the final source handle is propagated be
     await assert.rejects(mapUiCodeCandidates(root, ['Last.cs'], xaml, controller.signal), { name: 'AbortError' });
   } finally { fs.open = originalOpen; }
 }));
+
+it('parameterized Binding/x:Bind paths and high-frequency attributes map while complex expressions stay unsupported', async () => fixture(async root => {
+  await fs.writeFile(path.join(root, 'View.xaml'), [
+    '<StackPanel>',
+    '<Button AutomationProperties.AutomationId="A" Command="{Binding SaveCommand, Mode=OneWay}" IsEnabled="{Binding Path=ViewModel.CanSave, UpdateSourceTrigger=PropertyChanged}"/>',
+    '<CheckBox AutomationProperties.AutomationId="B" IsChecked="{x:Bind ViewModel.IsBusy, Mode=OneWay}" Visibility="{x:Bind ViewModel.PanelVisibility}" Checked="OnChecked"/>',
+    '<TextBlock AutomationProperties.AutomationId="C" Text="{Binding Items[0].Name}" IsEnabled="{x:Bind ViewModel.CheckReady(Flag)}"/>',
+    '</StackPanel>',
+  ].join('\n'));
+  await fs.writeFile(path.join(root, 'ViewModel.cs'), [
+    'class ViewModel {',
+    '  public ICommand SaveCommand { get; }',
+    '  public bool CanSave { get; set; }',
+    '  public bool IsBusy { get; set; }',
+    '  public Visibility PanelVisibility { get; }',
+    '  private void OnChecked(object sender, RoutedEventArgs e) {}',
+    '}',
+  ].join('\n'));
+  const rootTree: UiNode = {
+    id: 1, parentId: null, automationId: 'A', children: [
+      { id: 2, parentId: 1, automationId: 'B', children: [] },
+      { id: 3, parentId: 1, automationId: 'C', children: [] },
+    ],
+  };
+  const xaml = await mapUiSources(root, ['View.xaml'], rootTree);
+  const result = await mapUiCodeCandidates(root, ['ViewModel.cs'], xaml);
+  assert.equal(result.runtimeSourceVerified, false);
+  const byAttr = (nodeId: number, attr: string) => result.clues.find(c => c.nodeId === nodeId && c.xaml.attribute === attr)!;
+  assert.equal(byAttr(1, 'Command').identifier, 'SaveCommand');
+  assert.equal(byAttr(1, 'Command').status, 'candidate');
+  assert.equal(byAttr(1, 'IsEnabled').identifier, 'CanSave');
+  assert.equal(byAttr(1, 'IsEnabled').status, 'candidate');
+  assert.equal(byAttr(2, 'IsChecked').identifier, 'IsBusy');
+  assert.equal(byAttr(2, 'IsChecked').status, 'candidate');
+  assert.equal(byAttr(2, 'Visibility').identifier, 'PanelVisibility');
+  assert.equal(byAttr(2, 'Visibility').status, 'candidate');
+  assert.equal(byAttr(2, 'Checked').identifier, 'OnChecked');
+  assert.equal(byAttr(2, 'Checked').status, 'candidate');
+  assert.equal(byAttr(3, 'Text').status, 'unsupported');
+  assert.equal(byAttr(3, 'IsEnabled').status, 'unsupported');
+}));
+
+it('CommunityToolkit.Mvvm RelayCommand and ObservableProperty conventions apply only when no direct match exists', async () => fixture(async root => {
+  await fs.writeFile(path.join(root, 'View.xaml'), [
+    '<StackPanel>',
+    '<Button AutomationProperties.AutomationId="Save" Command="{Binding SaveCommand}"/>',
+    '<CheckBox AutomationProperties.AutomationId="Busy" IsChecked="{Binding IsBusy}"/>',
+    '<Button AutomationProperties.AutomationId="Direct" Command="{Binding DirectCommand}"/>',
+    '</StackPanel>',
+  ].join('\n'));
+  await fs.writeFile(path.join(root, 'ViewModel.cs'), [
+    'partial class ViewModel {',
+    '  [RelayCommand(CanExecute = nameof(CanSave))]',
+    '  private Task SaveAsync() => Task.CompletedTask;',
+    '  [ObservableProperty]',
+    '  private bool _isBusy;',
+    '  public ICommand DirectCommand { get; }',
+    '  [RelayCommand]',
+    '  private void Direct() {}',
+    '}',
+  ].join('\n'));
+  const rootTree: UiNode = {
+    id: 1, parentId: null, automationId: 'Save', children: [
+      { id: 2, parentId: 1, automationId: 'Busy', children: [] },
+      { id: 3, parentId: 1, automationId: 'Direct', children: [] },
+    ],
+  };
+  const xaml = await mapUiSources(root, ['View.xaml'], rootTree);
+  const result = await mapUiCodeCandidates(root, ['ViewModel.cs'], xaml);
+  assert.equal(result.runtimeSourceVerified, false);
+  const saveClue = result.clues.find(c => c.identifier === 'SaveCommand')!;
+  assert.equal(saveClue.status, 'candidate');
+  assert.equal(saveClue.reason, 'mvvm-generator-convention-candidate');
+  assert.equal(saveClue.candidates[0].kind, 'mvvm-convention');
+  assert.equal(saveClue.candidates[0].relatedSymbol, 'SaveAsync');
+  assert.equal(saveClue.candidates[0].line, 3);
+  const busyClue = result.clues.find(c => c.identifier === 'IsBusy')!;
+  assert.equal(busyClue.status, 'candidate');
+  assert.equal(busyClue.reason, 'mvvm-generator-convention-candidate');
+  assert.equal(busyClue.candidates[0].kind, 'mvvm-convention');
+  assert.equal(busyClue.candidates[0].relatedSymbol, '_isBusy');
+  assert.equal(busyClue.candidates[0].line, 5);
+  const directClue = result.clues.find(c => c.identifier === 'DirectCommand')!;
+  assert.equal(directClue.status, 'candidate');
+  assert.equal(directClue.reason, 'literal-identifier-candidate');
+  assert.equal(directClue.candidates[0].kind, 'declaration');
+  assert.equal(directClue.candidates[0].line, 6);
+}));

@@ -12,4 +12,24 @@ public static class UiPropertyEvidence
         } catch (OperationCanceledException) { throw; }
         catch { issues.Add(name + ":error"); }
     }
+
+    // Cached COM read with ignoreDefaultValue=1: ReservedNotSupportedValue or null stays unsupported, never default.
+    public static void ReadCached<T>(
+        string name,
+        Func<object?> getter,
+        object notSupportedSentinel,
+        Func<object, T> convert,
+        Action<T> assign,
+        List<string> issues)
+    {
+        try {
+            var raw = getter();
+            if (raw == null || ReferenceEquals(raw, notSupportedSentinel) || Equals(raw, notSupportedSentinel)) {
+                issues.Add(name + ":unsupported");
+                return;
+            }
+            assign(convert(raw));
+        } catch (OperationCanceledException) { throw; }
+        catch { issues.Add(name + ":error"); }
+    }
 }

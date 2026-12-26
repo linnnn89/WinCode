@@ -6,6 +6,7 @@ using FlaUI.Core.Input;
 using FlaUI.Core.WindowsAPI;
 using FlaUI.Core.Definitions;
 using FlaUI.UIA3;
+using Uia = Interop.UIAutomationClient;
 using static WinCode.UIA.Host.WindowResolver;
 
 namespace WinCode.UIA.Host;
@@ -53,6 +54,7 @@ internal static class UiActionExecutor
 
     internal static InspectResponse Execute(InspectRequest request, CancellationToken cancellationToken)
     {
+        var resolveTimer = Stopwatch.StartNew();
         var targetHwnd = ResolveTargetWindow(request, out var resolvedPid, out var candidateWindows, out var resolveError);
         if (targetHwnd == IntPtr.Zero)
             return Failed(request, resolveError ?? "WINDOW_NOT_FOUND",
@@ -61,10 +63,12 @@ internal static class UiActionExecutor
         using var automation = new UIA3Automation();
         // Windows normally focuses a control before Invoke or SetValue. Shared-desktop calls must bypass that step.
         if (request.BackgroundOnly) automation.NativeAutomation2.AutoSetFocus = 0;
-        var root = automation.FromHandle(targetHwnd);
-        if (root == null)
+        var nativeAutomation = automation.NativeAutomation;
+        var rootNative = nativeAutomation.ElementFromHandle(targetHwnd);
+        if (rootNative == null)
             return Failed(request, "UIA_ELEMENT_NOT_AVAILABLE",
                 "Unable to create UIA AutomationElement from target window handle.");
+        var windowResolveMs = (int)resolveTimer.ElapsedMilliseconds;
 
         var identity = new ResolvedWindow(resolvedPid > 0 ? resolvedPid : request.Pid, $"0x{targetHwnd.ToInt64():X}");
         var query = new UiQueryDto
@@ -73,17 +77,42 @@ internal static class UiActionExecutor
             Name = request.TargetName,
             ControlType = request.TargetControlType,
         };
-        var walker = automation.TreeWalkerFactory.GetControlViewWalker();
+        var nativeWalker = nativeAutomation.ControlViewWalker;
+        var notSupported = nativeAutomation.ReservedNotSupportedValue;
         var elapsed = Stopwatch.StartNew();
-        var scopedRoot = UiScopeResolver.Resolve(root, walker, request.ScopePath, elapsed, cancellationToken, out var scopeResult);
+        var scopedRoot = UiScopeResolver.ResolveCached(rootNative, nativeAutomation, nativeWalker, request.ScopePath, elapsed, cancellationToken, out var scopeResult);
         if (scopedRoot == null)
             return UiScopeResolver.Failed(request, scopeResult!, identity.Pid, identity.Hwnd);
-        var search = new BoundedUiSearch<AutomationElement>();
-        search.Run(scopedRoot, walker.GetFirstChild, walker.GetNextSibling,
-            element => UiTreeReader.MatchesQuery(element, query), MaxSearchNodes, MaxMatches, cancellationToken,
-            milliseconds: request.ScopePath == null ? 2000 : UiScopeResolver.Remaining(elapsed));
+        var queryCache = UiTreeReader.CreateQueryCacheRequest(nativeAutomation, query);
+        Uia.IUIAutomationElement? cachedScopeRoot = null;
+        try { cachedScopeRoot = scopedRoot.BuildUpdatedCache(queryCache); }
+        catch (OperationCanceledException) { throw; }
+        catch { /* fallback below */ }
+        var search = new BoundedUiSearch<Uia.IUIAutomationElement>();
+        if (cachedScopeRoot != null)
+        {
+            search.Run(cachedScopeRoot,
+                el => nativeWalker.GetFirstChildElementBuildCache(el, queryCache),
+                el => nativeWalker.GetNextSiblingElementBuildCache(el, queryCache),
+                el => UiTreeReader.MatchesCachedQuery(el, query, notSupported), MaxSearchNodes, MaxMatches, cancellationToken,
+                milliseconds: request.ScopePath == null ? 2000 : UiScopeResolver.Remaining(elapsed));
+        }
+        else
+        {
+            search.Run(scopedRoot,
+                nativeWalker.GetFirstChildElement,
+                nativeWalker.GetNextSiblingElement,
+                el => UiTreeReader.MatchesQuery(automation.WrapNativeElement(el), query), MaxSearchNodes, MaxMatches, cancellationToken,
+                milliseconds: request.ScopePath == null ? 2000 : UiScopeResolver.Remaining(elapsed));
+        }
+        var scopeAndSearchMs = (int)elapsed.ElapsedMilliseconds;
 
-        InspectResponse WithScope(InspectResponse response) { response.ScopeResult = scopeResult; return response; }
+        InspectResponse WithScope(InspectResponse response)
+        {
+            response.ScopeResult = scopeResult;
+            response.Timings = new UiTimingsDto { WindowResolveMs = windowResolveMs, ScopeAndSearchMs = scopeAndSearchMs };
+            return response;
+        }
 
         if (search.Matches.Count > 1)
             return WithScope(Failed(request, "TARGET_AMBIGUOUS",
@@ -94,8 +123,9 @@ internal static class UiActionExecutor
         if (search.Matches.Count == 0)
             return WithScope(Failed(request, "TARGET_NOT_FOUND", "No control in the selected scope matched the selector.", identity));
 
-        var target = search.Matches[0];
-        var evidence = Describe(target);
+        var targetNative = search.Matches[0];
+        var target = automation.WrapNativeElement(targetNative);
+        var evidence = DescribeCached(targetNative, target, nativeAutomation, notSupported);
         cancellationToken.ThrowIfCancellationRequested();
 
         return WithScope(request.Action switch
@@ -295,6 +325,30 @@ internal static class UiActionExecutor
         try { return element.Properties.IsEnabled.TryGetValue(out var enabled) && !enabled; }
         catch (OperationCanceledException) { throw; }
         catch { return false; }
+    }
+
+    private static UiTargetDto DescribeCached(
+        Uia.IUIAutomationElement nativeTarget, AutomationElement target,
+        Uia.IUIAutomation nativeAutomation, object notSupported)
+    {
+        try
+        {
+            var cached = nativeTarget.BuildUpdatedCache(UiTreeReader.CreateReadCacheRequest(nativeAutomation, readStates: false));
+            var node = UiTreeReader.ReadCachedElementProperties(cached, notSupported, 0, null, new RectDto(0, 0, 0, 0), readStates: false);
+            return new UiTargetDto
+            {
+                AutomationId = node.AutomationId,
+                Name = node.Name,
+                ClassName = node.ClassName,
+                ControlType = node.ControlType,
+                IsEnabled = node.IsEnabled,
+                IsOffscreen = node.IsOffscreen,
+                Bounds = node.Bounds,
+                PropertyIssues = node.PropertyIssues
+            };
+        }
+        catch (OperationCanceledException) { throw; }
+        catch { return Describe(target); }
     }
 
     private static UiTargetDto Describe(AutomationElement element)

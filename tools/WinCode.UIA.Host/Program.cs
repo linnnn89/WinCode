@@ -11,6 +11,7 @@ using FlaUI.Core;
 using FlaUI.Core.AutomationElements;
 using FlaUI.Core.Definitions;
 using FlaUI.UIA3;
+using Uia = Interop.UIAutomationClient;
 using WinCode.Native;
 
 using static WinCode.UIA.Host.NativeWindows;
@@ -23,6 +24,7 @@ namespace WinCode.UIA.Host;
 
 public static class Program
 {
+    private static readonly Stopwatch HostTimer = Stopwatch.StartNew();
     private static UiAudit? currentAudit;
     private static bool indicatorDisplayed;
     private static bool desktopNotice;
@@ -169,7 +171,7 @@ public static class Program
             using var recordingNotice = RecordingIndicator.Show();
             indicatorDisplayed = true;
 
-            var result = ExecuteInspect(request, cts.Token);
+            var result = ExecuteInspect(request, cts.Token, timeoutMs);
             WriteSuccessResponse(request.RequestId, result);
         }
         catch (JsonException)
@@ -200,8 +202,10 @@ public static class Program
         }
     }
 
-    private static InspectResponse ExecuteInspect(InspectRequest request, CancellationToken ct)
+    private static InspectResponse ExecuteInspect(InspectRequest request, CancellationToken ct, int timeoutMs)
     {
+        var requestTimer = Stopwatch.StartNew();
+        var phaseTimer = Stopwatch.StartNew();
         var targetHwnd = ResolveTargetWindow(request, out var resolvedPid, out var candidateWindows, out var resolveError);
         if (targetHwnd == IntPtr.Zero)
         {
@@ -242,10 +246,12 @@ public static class Program
         }
 
         var captureOrigin = new RectDto(captureRect.Left, captureRect.Top, captureRect.Width, captureRect.Height);
+        var framework = DetectWindowFramework(targetHwnd);
 
         using var automation = new UIA3Automation();
-        var rootElement = automation.FromHandle(targetHwnd);
-        if (rootElement == null)
+        var nativeAutomation = automation.NativeAutomation;
+        var rootNative = nativeAutomation.ElementFromHandle(targetHwnd);
+        if (rootNative == null)
         {
             return new InspectResponse
             {
@@ -259,8 +265,9 @@ public static class Program
 
         var maxDepth = request.MaxDepth is > 0 ? request.MaxDepth.Value : 6;
         var maxNodes = request.MaxNodes is > 0 ? request.MaxNodes.Value : 300;
+        var windowResolveMs = (int)phaseTimer.ElapsedMilliseconds;
 
-        var context = new TraversalContext
+        TraversalContext NewContext() => new()
         {
             MaxDepth = maxDepth,
             MaxNodes = maxNodes,
@@ -268,30 +275,111 @@ public static class Program
             CancellationToken = ct,
             ReadStates = request.ReadStates
         };
+        var context = NewContext();
 
-        var walker = automation.TreeWalkerFactory.GetControlViewWalker();
+        var nativeWalker = nativeAutomation.ControlViewWalker;
+        var notSupported = nativeAutomation.ReservedNotSupportedValue;
         var searchElapsed = Stopwatch.StartNew();
-        var scopedRoot = UiScopeResolver.Resolve(rootElement, walker, request.ScopePath, searchElapsed, ct, out var scopeResult);
+        var scopedRoot = UiScopeResolver.ResolveCached(rootNative, nativeAutomation, nativeWalker, request.ScopePath, searchElapsed, ct, out var scopeResult);
         if (scopedRoot == null)
             return UiScopeResolver.Failed(request, scopeResult!, resolvedPid > 0 ? resolvedPid : request.Pid, $"0x{targetHwnd.ToInt64():X}");
+        var readCache = CreateReadCacheRequest(nativeAutomation, request.ReadStates);
         QueryResultDto? queryResult = null;
-        AutomationElement? selected = scopedRoot;
+        Uia.IUIAutomationElement? selected = scopedRoot;
         if (request.Query is { } query) {
-            var search = new BoundedUiSearch<AutomationElement>();
-            search.Run(scopedRoot, walker.GetFirstChild, walker.GetNextSibling,
-                element => MatchesQuery(element, query), query.MaxSearchNodes ?? 1000, query.MaxMatches ?? 10, ct,
-                milliseconds: request.ScopePath == null ? 2000 : UiScopeResolver.Remaining(searchElapsed));
+            var queryCache = CreateQueryCacheRequest(nativeAutomation, query);
+            Uia.IUIAutomationElement? cachedSearchRoot = null;
+            try { cachedSearchRoot = scopedRoot.BuildUpdatedCache(queryCache); }
+            catch (OperationCanceledException) { throw; }
+            catch { /* fallback below */ }
+            var search = new BoundedUiSearch<Uia.IUIAutomationElement>();
+            if (cachedSearchRoot != null)
+            {
+                search.Run(cachedSearchRoot,
+                    el => nativeWalker.GetFirstChildElementBuildCache(el, queryCache),
+                    el => nativeWalker.GetNextSiblingElementBuildCache(el, queryCache),
+                    el => MatchesCachedQuery(el, query, notSupported), query.MaxSearchNodes ?? 1000, query.MaxMatches ?? 10, ct,
+                    milliseconds: request.ScopePath == null ? 2000 : UiScopeResolver.Remaining(searchElapsed));
+            }
+            else
+            {
+                search.Run(scopedRoot,
+                    nativeWalker.GetFirstChildElement,
+                    nativeWalker.GetNextSiblingElement,
+                    el => MatchesQuery(automation.WrapNativeElement(el), query), query.MaxSearchNodes ?? 1000, query.MaxMatches ?? 10, ct,
+                    milliseconds: request.ScopePath == null ? 2000 : UiScopeResolver.Remaining(searchElapsed));
+            }
             queryResult = new QueryResultDto {
                 SearchComplete = search.Complete, VisitedNodes = search.Visited, Reason = search.Reason,
                 Status = search.Matches.Count > 1 ? "ambiguous" : !search.Complete ? "incomplete" : search.Matches.Count == 0 ? "not-found" : "unique"
             };
             int candidateId = 0;
             foreach (var match in search.Matches)
-                queryResult.Matches.Add(ReadElementProperties(match, ++candidateId, null, captureOrigin, request.ReadStates));
+            {
+                try
+                {
+                    var cachedMatch = match.BuildUpdatedCache(readCache);
+                    queryResult.Matches.Add(ReadCachedElementProperties(cachedMatch, notSupported, ++candidateId, null, captureOrigin, request.ReadStates));
+                }
+                catch (OperationCanceledException) { throw; }
+                catch
+                {
+                    queryResult.Matches.Add(ReadElementProperties(automation.WrapNativeElement(match), ++candidateId, null, captureOrigin, request.ReadStates));
+                }
+            }
             // No guess from the first hit: uniqueness requires a complete bounded search.
             selected = search.Complete && search.Matches.Count == 1 ? search.Matches[0] : null;
         }
-        var rootNode = selected == null ? null : TraverseElement(selected, walker, null, 1, context);
+        var scopeAndSearchMs = (int)searchElapsed.ElapsedMilliseconds;
+
+        UiNodeDto? RunTraversal(Uia.IUIAutomationElement target, TraversalContext ctx)
+        {
+            Uia.IUIAutomationElement? cachedRoot = null;
+            try { cachedRoot = target.BuildUpdatedCache(readCache); }
+            catch (OperationCanceledException) { throw; }
+            catch { /* fallback to uncached FlaUI traversal */ }
+            return cachedRoot != null
+                ? TraverseElementCached(cachedRoot, nativeWalker, readCache, notSupported, null, 1, ctx)
+                : TraverseElement(automation.WrapNativeElement(target), automation.TreeWalkerFactory.GetControlViewWalker(), null, 1, ctx);
+        }
+
+        phaseTimer.Restart();
+        var rootNode = selected == null ? null : RunTraversal(selected, context);
+
+        string? providerDiagnostic = null;
+        if (selected != null && request.Query == null && request.ScopePath == null &&
+            framework.FrameworkHint is "cef-chromium" or "webview2" &&
+            framework.RenderWidgetHostHwnd != IntPtr.Zero &&
+            NeedsChromiumAxWakeup(rootNode, context))
+        {
+            // Read-only probe on Chrome_RenderWidgetHostHWND to let Chromium lazily materialize AXTree.
+            if (timeoutMs - requestTimer.ElapsedMilliseconds >= 250)
+            {
+                try
+                {
+                    var renderHost = nativeAutomation.ElementFromHandle(framework.RenderWidgetHostHwnd);
+                    if (renderHost != null) _ = nativeWalker.GetFirstChildElement(renderHost);
+                }
+                catch (OperationCanceledException) { throw; }
+                catch { /* ignore provider probe errors */ }
+
+                for (int attempt = 0; attempt < 2; attempt++)
+                {
+                    if (timeoutMs - requestTimer.ElapsedMilliseconds < 150) break;
+                    if (ct.WaitHandle.WaitOne(120)) ct.ThrowIfCancellationRequested();
+                    var retryContext = NewContext();
+                    var retryNode = RunTraversal(selected, retryContext);
+                    if (retryNode != null && retryContext.TotalCount > context.TotalCount)
+                    {
+                        rootNode = retryNode;
+                        context = retryContext;
+                        providerDiagnostic = "chromium-axtree-awakened";
+                        break;
+                    }
+                }
+            }
+            providerDiagnostic ??= "chromium-axtree-empty-or-disabled";
+        }
 
         ct.ThrowIfCancellationRequested();
         if (rootNode != null)
@@ -300,6 +388,7 @@ public static class Program
             EnforceTreeJsonBudget(rootNode, MaxTextJsonBytes - 8 * 1024 -
                 (queryResult == null ? 0 : JsonSerializer.SerializeToUtf8Bytes(queryResult, JsonOptions).Length), context);
         }
+        var treeReadMs = (int)phaseTimer.ElapsedMilliseconds;
 
         var captureMode = (request.Capture ?? "none").ToLowerInvariant();
         string? screenshotBase64 = null;
@@ -311,9 +400,11 @@ public static class Program
         double? imageScale = null;
         bool? imageOmitted = null;
         string? imageOmittedReason = null;
+        var captureMs = 0;
 
         if (captureMode is "original" or "annotated")
         {
+            phaseTimer.Restart();
             var capture = CaptureWindowArea(targetHwnd, captureRect, request.BackgroundOnly);
             if (capture.Bitmap != null)
             {
@@ -352,6 +443,7 @@ public static class Program
                     ? "Window capture failed; screen fallback disabled by backgroundOnly."
                     : "Window capture failed.");
             }
+            captureMs = (int)phaseTimer.ElapsedMilliseconds;
         }
 
         ct.ThrowIfCancellationRequested();
@@ -383,8 +475,31 @@ public static class Program
             Truncated = context.Truncated,
             TruncateReason = context.TruncateReason,
             ScreenshotPngBase64 = screenshotBase64,
-            AnnotatedPngBase64 = annotatedBase64
+            AnnotatedPngBase64 = annotatedBase64,
+            FrameworkHint = framework.FrameworkHint,
+            ProviderDiagnostic = providerDiagnostic,
+            Timings = new UiTimingsDto
+            {
+                WindowResolveMs = windowResolveMs,
+                ScopeAndSearchMs = scopeAndSearchMs,
+                TreeReadMs = treeReadMs,
+                CaptureMs = captureMs
+            }
         };
+    }
+
+    private static bool NeedsChromiumAxWakeup(UiNodeDto? rootNode, TraversalContext context)
+    {
+        if (rootNode == null) return false;
+        if (context.TotalCount <= 2) return true;
+        return IsEmptyDocumentChain(rootNode);
+    }
+
+    private static bool IsEmptyDocumentChain(UiNodeDto node)
+    {
+        if (string.Equals(node.ControlType, "Document", StringComparison.Ordinal))
+            return node.Children.Count == 0;
+        return node.Children.Count == 1 && IsEmptyDocumentChain(node.Children[0]);
     }
 
     private static void WriteSuccessResponse(string? requestId, InspectResponse response)
@@ -399,6 +514,8 @@ public static class Program
         }
         // OS high-water RSS through response preparation, not a hard process memory limit.
         using (var process = Process.GetCurrentProcess()) response.HelperPeakWorkingSetBytes = process.PeakWorkingSet64;
+        response.Timings ??= new UiTimingsDto();
+        response.Timings.HostTotalMs = (int)HostTimer.ElapsedMilliseconds;
         var json = JsonSerializer.Serialize(response, JsonOptions);
         Console.WriteLine(json);
         Console.Out.Flush();

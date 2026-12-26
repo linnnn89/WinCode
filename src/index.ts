@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { getDefaultConfig, WINCODE_VERSION } from './Core/Config.js';
+import { getDefaultConfig, parseCapabilities, WINCODE_VERSION, type WinCodeCapability } from './Core/Config.js';
 import { ToolRouter } from './Core/ToolRouter.js';
 import { absoluteWorkspace } from './Core/DynamicWorkspaces.js';
 import { resolveWorkspaceDirectory } from './Core/FileSystemBoundary.js';
@@ -14,6 +14,7 @@ import { connectionGuide } from './Gateway/ConnectionGuide.js';
 async function main() {
   let workspaceRoot = process.cwd();
   let workspaceRootSource: 'argument' | 'cwd' = 'cwd';
+  let capabilities: WinCodeCapability[] | undefined;
   const args = process.argv.slice(2);
   const dynamic = args.includes('--dynamic-workspace');
   for (let i = 0; i < args.length; i++) {
@@ -22,6 +23,10 @@ async function main() {
       if (!target || !path.isAbsolute(target)) throw new Error('--workspace requires an absolute directory path.');
       workspaceRoot = dynamic ? absoluteWorkspace(target) : target;
       workspaceRootSource = 'argument';
+    } else if (args[i] === '--caps') {
+      capabilities = parseCapabilities(args[++i]);
+    } else if (args[i].startsWith('--caps=')) {
+      capabilities = parseCapabilities(args[i].slice('--caps='.length));
     }
   }
 
@@ -72,6 +77,7 @@ async function main() {
       throw new Error('--repomix-cli requires an absolute JavaScript entry (.js, .cjs or .mjs).');
     config.adapters.repomix.customCliPath = entry;
   }
+  if (capabilities) config.capabilities = capabilities;
   // 此文件是用户显式选择的启动配置，不从目标仓库自动发现或接受 MCP 参数指定执行程序。
   const roslynIndex = args.indexOf('--roslyn-config');
   if (roslynIndex >= 0) {

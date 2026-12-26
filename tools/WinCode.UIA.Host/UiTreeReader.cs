@@ -11,6 +11,8 @@ using FlaUI.Core;
 using FlaUI.Core.AutomationElements;
 using FlaUI.Core.Definitions;
 using FlaUI.UIA3;
+using FlaUI.UIA3.Converters;
+using Uia = Interop.UIAutomationClient;
 using static WinCode.UIA.Host.HostJson;
 
 namespace WinCode.UIA.Host;
@@ -74,6 +76,178 @@ internal static class UiTreeReader
             context.TruncateReason ??= "enumerationFailed";
         }
 
+        return node;
+    }
+
+    // Request-local CacheRequest: caches only the target element's properties (never eager subtree).
+    internal static Uia.IUIAutomationCacheRequest CreateReadCacheRequest(Uia.IUIAutomation nativeAutomation, bool readStates)
+    {
+        var req = nativeAutomation.CreateCacheRequest();
+        req.TreeScope = Uia.TreeScope.TreeScope_Element;
+        req.AutomationElementMode = Uia.AutomationElementMode.AutomationElementMode_Full;
+        req.AddProperty(Uia.UIA_PropertyIds.UIA_NamePropertyId);
+        req.AddProperty(Uia.UIA_PropertyIds.UIA_AutomationIdPropertyId);
+        req.AddProperty(Uia.UIA_PropertyIds.UIA_ClassNamePropertyId);
+        req.AddProperty(Uia.UIA_PropertyIds.UIA_ControlTypePropertyId);
+        req.AddProperty(Uia.UIA_PropertyIds.UIA_IsEnabledPropertyId);
+        req.AddProperty(Uia.UIA_PropertyIds.UIA_IsOffscreenPropertyId);
+        req.AddProperty(Uia.UIA_PropertyIds.UIA_BoundingRectanglePropertyId);
+        if (readStates)
+        {
+            req.AddPattern(Uia.UIA_PatternIds.UIA_TogglePatternId);
+            req.AddProperty(Uia.UIA_PropertyIds.UIA_ToggleToggleStatePropertyId);
+            req.AddPattern(Uia.UIA_PatternIds.UIA_SelectionItemPatternId);
+            req.AddProperty(Uia.UIA_PropertyIds.UIA_SelectionItemIsSelectedPropertyId);
+            req.AddPattern(Uia.UIA_PatternIds.UIA_ExpandCollapsePatternId);
+            req.AddProperty(Uia.UIA_PropertyIds.UIA_ExpandCollapseExpandCollapseStatePropertyId);
+        }
+        return req;
+    }
+
+    internal static Uia.IUIAutomationCacheRequest CreateQueryCacheRequest(Uia.IUIAutomation nativeAutomation, UiQueryDto query)
+    {
+        var req = nativeAutomation.CreateCacheRequest();
+        req.TreeScope = Uia.TreeScope.TreeScope_Element;
+        req.AutomationElementMode = Uia.AutomationElementMode.AutomationElementMode_Full;
+        if (query.AutomationId != null) req.AddProperty(Uia.UIA_PropertyIds.UIA_AutomationIdPropertyId);
+        if (query.Name != null) req.AddProperty(Uia.UIA_PropertyIds.UIA_NamePropertyId);
+        if (query.ControlType != null) req.AddProperty(Uia.UIA_PropertyIds.UIA_ControlTypePropertyId);
+        return req;
+    }
+
+    internal static UiNodeDto? TraverseElementCached(
+        Uia.IUIAutomationElement element,
+        Uia.IUIAutomationTreeWalker walker,
+        Uia.IUIAutomationCacheRequest cacheRequest,
+        object notSupported,
+        int? parentId,
+        int currentDepth,
+        TraversalContext context)
+    {
+        context.CancellationToken.ThrowIfCancellationRequested();
+
+        if (context.TotalCount >= context.MaxNodes)
+        {
+            context.Truncated = true;
+            context.TruncateReason ??= "maxNodes";
+            return null;
+        }
+
+        var nodeId = ++context.CurrentId;
+        context.TotalCount++;
+        if (currentDepth > context.MaxDepthReached)
+        {
+            context.MaxDepthReached = currentDepth;
+        }
+
+        var node = ReadCachedElementProperties(element, notSupported, nodeId, parentId, context.CaptureOrigin, context.ReadStates);
+        context.CollectedNodes.Add(node);
+
+        try
+        {
+            var child = currentDepth >= context.MaxDepth
+                ? walker.GetFirstChildElement(element)
+                : walker.GetFirstChildElementBuildCache(element, cacheRequest);
+            if (currentDepth >= context.MaxDepth)
+            {
+                if (child != null) { context.Truncated = true; context.TruncateReason ??= "maxDepth"; }
+                return node;
+            }
+            while (child != null && context.TotalCount < context.MaxNodes)
+            {
+                var childNode = TraverseElementCached(child, walker, cacheRequest, notSupported, nodeId, currentDepth + 1, context);
+                if (childNode != null)
+                {
+                    node.Children.Add(childNode);
+                }
+                child = context.TotalCount < context.MaxNodes
+                    ? walker.GetNextSiblingElementBuildCache(child, cacheRequest)
+                    : walker.GetNextSiblingElement(child);
+            }
+
+            if (child != null && context.TotalCount >= context.MaxNodes)
+            {
+                context.Truncated = true;
+                context.TruncateReason ??= "maxNodes";
+            }
+        }
+        catch (OperationCanceledException) { throw; }
+        catch
+        {
+            context.TraversalErrors++;
+            context.Truncated = true;
+            context.TruncateReason ??= "enumerationFailed";
+        }
+
+        return node;
+    }
+
+    internal static bool? MatchesCachedQuery(Uia.IUIAutomationElement element, UiQueryDto query, object notSupported)
+    {
+        bool unknown = false;
+        bool Test(int propertyId, string? expected, Func<object, string?> format)
+        {
+            if (expected == null) return true;
+            try
+            {
+                var raw = element.GetCachedPropertyValueEx(propertyId, 1);
+                if (raw == null || ReferenceEquals(raw, notSupported) || Equals(raw, notSupported))
+                    return false;
+                return string.Equals(format(raw), expected, StringComparison.Ordinal);
+            }
+            catch (OperationCanceledException) { throw; }
+            catch { unknown = true; return true; }
+        }
+        if (!Test(Uia.UIA_PropertyIds.UIA_AutomationIdPropertyId, query.AutomationId, v => v as string ?? v.ToString()) ||
+            !Test(Uia.UIA_PropertyIds.UIA_NamePropertyId, query.Name, v => v as string ?? v.ToString()) ||
+            !Test(Uia.UIA_PropertyIds.UIA_ControlTypePropertyId, query.ControlType, v => ControlTypeConverter.ToControlType(v).ToString()))
+            return false;
+        return unknown ? null : true;
+    }
+
+    internal static UiNodeDto ReadCachedElementProperties(
+        Uia.IUIAutomationElement element, object notSupported, int id, int? parentId,
+        RectDto captureOrigin, bool readStates = false)
+    {
+        var issues = new List<string>();
+        var node = new UiNodeDto { Id = id, ParentId = parentId };
+        void Read<T>(string name, int propertyId, Func<object, T> convert, Action<T> assign) =>
+            UiPropertyEvidence.ReadCached(name, () => element.GetCachedPropertyValueEx(propertyId, 1), notSupported, convert, assign, issues);
+        string? Clip(string? value, string name)
+        {
+            if (value?.Length > 256) { issues.Add(name + ":truncated"); return value[..256]; }
+            return value;
+        }
+        Read("name", Uia.UIA_PropertyIds.UIA_NamePropertyId, v => v as string ?? v.ToString() ?? string.Empty, v => node.Name = Clip(v, "name"));
+        Read("automationId", Uia.UIA_PropertyIds.UIA_AutomationIdPropertyId, v => v as string ?? v.ToString() ?? string.Empty, v => node.AutomationId = Clip(v, "automationId"));
+        Read("className", Uia.UIA_PropertyIds.UIA_ClassNamePropertyId, v => v as string ?? v.ToString() ?? string.Empty, v => node.ClassName = Clip(v, "className"));
+        Read("controlType", Uia.UIA_PropertyIds.UIA_ControlTypePropertyId, v => ControlTypeConverter.ToControlType(v).ToString()!, v => node.ControlType = v);
+        Read("isEnabled", Uia.UIA_PropertyIds.UIA_IsEnabledPropertyId, Convert.ToBoolean, v => node.IsEnabled = v);
+        Read("isOffscreen", Uia.UIA_PropertyIds.UIA_IsOffscreenPropertyId, Convert.ToBoolean, v => node.IsOffscreen = v);
+        Read("bounds", Uia.UIA_PropertyIds.UIA_BoundingRectanglePropertyId, v => (Rectangle)ValueConverter.ToRectangle(v), rect =>
+        {
+            node.Bounds = new RectDto(rect.X, rect.Y, rect.Width, rect.Height);
+            node.RelativeBounds = new RectDto(rect.X - captureOrigin.X, rect.Y - captureOrigin.Y, rect.Width, rect.Height);
+        });
+        if (readStates)
+        {
+            string State(Func<string> read)
+            {
+                try { return read(); }
+                catch (OperationCanceledException) { throw; }
+                catch { return "unknown"; }
+            }
+            node.States = new UiStatesDto
+            {
+                Toggle = State(() => element.GetCachedPattern(Uia.UIA_PatternIds.UIA_TogglePatternId) is Uia.IUIAutomationTogglePattern p
+                    ? ((ToggleState)(int)p.CachedToggleState).ToString() : "unsupported"),
+                Selection = State(() => element.GetCachedPattern(Uia.UIA_PatternIds.UIA_SelectionItemPatternId) is Uia.IUIAutomationSelectionItemPattern p
+                    ? (p.CachedIsSelected != 0 ? "selected" : "not-selected") : "unsupported"),
+                ExpandCollapse = State(() => element.GetCachedPattern(Uia.UIA_PatternIds.UIA_ExpandCollapsePatternId) is Uia.IUIAutomationExpandCollapsePattern p
+                    ? ((ExpandCollapseState)(int)p.CachedExpandCollapseState).ToString() : "unsupported")
+            };
+        }
+        node.PropertyIssues = issues.Count == 0 ? null : issues;
         return node;
     }
 

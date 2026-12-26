@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using FlaUI.Core;
 using FlaUI.Core.AutomationElements;
+using Uia = Interop.UIAutomationClient;
 
 namespace WinCode.UIA.Host;
 
@@ -23,6 +24,37 @@ internal static class UiScopeResolver
             var search = new BoundedUiSearch<AutomationElement>();
             search.Run(current, walker.GetFirstChild, walker.GetNextSibling,
                 element => UiTreeReader.MatchesQuery(element, path[index].AsQuery()),
+                2000, 2, cancellation, milliseconds: Remaining(elapsed), includeRoot: false);
+            evidence!.VisitedNodes += search.Visited;
+            if (search.Matches.Count > 1 || !search.Complete || search.Matches.Count == 0) {
+                evidence.FailedIndex = index;
+                evidence.Status = search.Matches.Count > 1 ? "ambiguous" : !search.Complete ? "incomplete" : "not-found";
+                evidence.Reason = search.Reason;
+                return null;
+            }
+            current = search.Matches[0];
+            evidence.ResolvedCount++;
+        }
+        return current;
+    }
+
+    internal static Uia.IUIAutomationElement? ResolveCached(
+        Uia.IUIAutomationElement root, Uia.IUIAutomation nativeAutomation, Uia.IUIAutomationTreeWalker walker,
+        List<UiScopeSelectorDto>? path, Stopwatch elapsed, CancellationToken cancellation,
+        out ScopeResultDto? evidence)
+    {
+        evidence = path == null ? null : new ScopeResultDto();
+        if (path == null) return root;
+        var notSupported = nativeAutomation.ReservedNotSupportedValue;
+        var current = root;
+        for (int index = 0; index < path.Count; index++) {
+            var hopQuery = path[index].AsQuery();
+            var hopCache = UiTreeReader.CreateQueryCacheRequest(nativeAutomation, hopQuery);
+            var search = new BoundedUiSearch<Uia.IUIAutomationElement>();
+            search.Run(current,
+                el => walker.GetFirstChildElementBuildCache(el, hopCache),
+                el => walker.GetNextSiblingElementBuildCache(el, hopCache),
+                el => UiTreeReader.MatchesCachedQuery(el, hopQuery, notSupported),
                 2000, 2, cancellation, milliseconds: Remaining(elapsed), includeRoot: false);
             evidence!.VisitedNodes += search.Visited;
             if (search.Matches.Count > 1 || !search.Complete || search.Matches.Count == 0) {

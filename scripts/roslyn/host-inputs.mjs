@@ -39,33 +39,43 @@ export async function verifyInputChanges(ctx) {
   await reload();
   assert.equal((await query(source.indexOf('Save(int'))).totalReferences, 2);
   report.scenarios.push('removing the input-writing target allows explicit recovery without replaying a failed query');
-  await fs.writeFile(path.join(root, 'App/Use.cs'), code['App/Use.cs'].replace('Api.Save(3)', 'Other.Save(3)'));
+  await fs.writeFile(path.join(root, 'App/Use.cs'), code['App/Use.cs'].replace('Api.Save(3)', 'Other.Save(3)').replace('}\n}\n', '}\n public void IncrementalProbe() {}\n}\n'));
   await assertStale('immediate query after source edit refuses old references');
   const firstSnapshot = ctx.snapshot;
-  await reload();
+  const incrementalReload = await reload();
+  assert.equal(incrementalReload.reloadMode, 'incremental', JSON.stringify(incrementalReload));
+  report.metrics.push({ incrementalCsReloadMs: incrementalReload.loadMs });
   assert.equal((await query(source.indexOf('Save(int'))).totalReferences, 1);
+  const probeId = `incremental-symbol-${ctx.nextId()}`;
+  child.stdin.write(JSON.stringify({ id: probeId, operation: 'symbols', snapshot: ctx.snapshot, query: 'IncrementalProbe', exactName: true }) + '\n');
+  const probeResult = await next();
+  assert.equal(probeResult.id, probeId);
+  assert.equal(probeResult.success, true, JSON.stringify(probeResult));
+  assert.equal(probeResult.symbols.length, 1);
   assert.equal((await query(source.indexOf('Save(int'), { snapshot: firstSnapshot })).errorCode, 'SNAPSHOT_STALE');
-  report.scenarios.push('reload reflects changed call and permanently expires old snapshot');
+  report.scenarios.push('pure .cs edit hits incremental reload, exposes new symbol and updated references, and permanently expires old snapshot');
 
   await fs.writeFile(path.join(root, 'App/Extra.cs'), 'class Extra { void Run() { Demo.Api.Save(9); } }');
   await assertStale('new source file invalidates the original reference file set');
-  await reload();
+  const addedReload = await reload();
+  assert.equal(addedReload.reloadMode, 'full', JSON.stringify(addedReload));
+  report.metrics.push({ fullNewFileReloadMs: addedReload.loadMs });
   const added = await query(source.indexOf('Save(int'));
   assert.equal(added.totalReferences, 2);
   assert.ok(added.references.some(item => item.file.endsWith('Extra.cs')));
-  report.scenarios.push('reloaded MSBuild Compile glob includes new call sites');
+  report.scenarios.push('reloaded MSBuild Compile glob falls back to full reload and includes new call sites');
 
   await fs.rename(path.join(root, 'App/Extra.cs'), path.join(root, 'App/Moved.cs'));
   await assertStale('renamed file invalidates old locations');
-  await reload();
+  assert.equal((await reload()).reloadMode, 'full');
   const renamed = await query(source.indexOf('Save(int'));
   assert.ok(renamed.references.some(item => item.file.endsWith('Moved.cs')));
   assert.ok(renamed.references.every(item => !item.file.endsWith('Extra.cs')));
   await fs.unlink(path.join(root, 'App/Moved.cs'));
   await assertStale('deleted file invalidates old references');
-  await reload();
+  assert.equal((await reload()).reloadMode, 'full');
   assert.equal((await query(source.indexOf('Save(int'))).totalReferences, 1);
-  report.scenarios.push('rename and delete reloads return only current paths');
+  report.scenarios.push('rename and delete reloads fall back to full reload and return only current paths');
 
   await fs.appendFile(path.join(root, 'App/obj/project.assets.json'), '\n');
   await assertStale('obj assets changes are tracked before another query');
@@ -83,7 +93,9 @@ export async function verifyInputChanges(ctx) {
   const originalProject = await fs.readFile(appProject, 'utf8');
   await fs.writeFile(appProject, originalProject.replace('</Project>', '<ItemGroup><Compile Remove="Conditional.cs" /></ItemGroup></Project>'));
   await assertStale('project Compile changes invalidate the loaded project graph');
-  await reload();
+  const projectReload = await reload();
+  assert.equal(projectReload.reloadMode, 'full', JSON.stringify(projectReload));
+  report.metrics.push({ fullCsprojReloadMs: projectReload.loadMs });
   assert.equal((await query(source.indexOf('Save(int'))).totalReferences, 1);
   report.scenarios.push('reload respects project file exclusions');
 
